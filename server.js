@@ -232,6 +232,8 @@ async function initDb() {
     await pool.query(`ALTER TABLE confirmed_bookings ADD COLUMN IF NOT EXISTS operator TEXT DEFAULT 'jaren'`);
     await pool.query(`ALTER TABLE pending_bookings   ADD COLUMN IF NOT EXISTS operator TEXT DEFAULT 'jaren'`);
     await pool.query(`UPDATE confirmed_bookings SET operator = 'jaren' WHERE operator IS NULL`);
+    // Day-before reminder email: set once sent so each booking only gets one.
+    await pool.query(`ALTER TABLE confirmed_bookings ADD COLUMN IF NOT EXISTS reminder_sent_at TIMESTAMPTZ DEFAULT NULL`);
     await pool.query(`
       CREATE TABLE IF NOT EXISTS reschedule_requests (
         id           SERIAL PRIMARY KEY,
@@ -250,10 +252,9 @@ async function initDb() {
         created_at  TIMESTAMPTZ DEFAULT NOW()
       )
     `);
-    await pool.query(`
-      INSERT INTO discount_codes (code, pct) VALUES ('SAVE10', 10), ('SAVE20', 20)
-      ON CONFLICT (code) DO NOTHING
-    `);
+    // (Removed: the startup seed of SAVE10/SAVE20. It re-created those codes on
+    // every deploy, so deleting them in admin never stuck — and they're easy
+    // to guess. Manage codes only from the admin Discount Codes panel.)
     await pool.query(`
       CREATE TABLE IF NOT EXISTS sms_log (
         id          SERIAL PRIMARY KEY,
@@ -3248,12 +3249,12 @@ app.post('/api/reschedule', rescheduleLimiter, async function(req, res) {
 });
 
 // ── ADMIN DASHBOARD ───────────────────────────────────────────
-// Read from env. Fallback to legacy literal so existing deploys don't lock out
-// before the env var is set. After confirming ADMIN_PASSWORD is set in Railway,
-// remove the fallback in a follow-up commit (and rotate the password).
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'monroe';
-if (!process.env.ADMIN_PASSWORD) {
-  console.warn('⚠️  ADMIN_PASSWORD env var not set — using legacy fallback. Set the env var and remove the fallback ASAP.');
+// Read ONLY from the ADMIN_PASSWORD env var in Railway. There is deliberately
+// no fallback password in the code — if the variable is missing, the main admin
+// login is simply disabled (nobody can log in as Jaren) until it's set.
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || null;
+if (!ADMIN_PASSWORD) {
+  console.error('⚠️  ADMIN_PASSWORD env var not set — main admin login is DISABLED until it is set in Railway.');
 }
 // Jeff's separate admin password. When set, logging in with it scopes the admin
 // to operator='jeff' only. If unset, Jeff simply has no login (Jaren still sees all).
@@ -3278,7 +3279,7 @@ function adminRole(req) {
 // Given a submitted password, return the operator it authenticates as, or null.
 function passwordRole(pass) {
   if (pass == null) return null;
-  if (safeEq(pass, ADMIN_PASSWORD)) return 'jaren';
+  if (ADMIN_PASSWORD && safeEq(pass, ADMIN_PASSWORD)) return 'jaren';
   if (ADMIN_PASSWORD_JEFF && safeEq(pass, ADMIN_PASSWORD_JEFF)) return 'jeff';
   return null;
 }
@@ -5276,7 +5277,15 @@ app.post('/admin/codes/delete', adminActionLimiter, async function(req, res) {
   } catch(e) { res.status(500).json({ error: e.message }); }
 });
 
-app.get('/api/validate-code', async function(req, res) {
+// Limit code checks so bots can't try thousands of guesses.
+const codeCheckLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  max: 15,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { valid: false, error: 'Too many code attempts — please wait a few minutes.' },
+});
+app.get('/api/validate-code', codeCheckLimiter, async function(req, res) {
   const code = (req.query.code || '').toUpperCase().trim();
   if (!code) return res.status(400).json({ error: 'No code provided' });
   try {
@@ -6221,6 +6230,7 @@ app.post('/admin/booking/:confId', adminActionLimiter, async function(req, res) 
         `UPDATE confirmed_bookings
             SET data = $1::jsonb,
                 miles = $2,
+                reminder_sent_at = CASE WHEN data->>'date' IS DISTINCT FROM ($1::jsonb)->>'date' THEN NULL ELSE reminder_sent_at END,
                 paid_at = COALESCE(paid_at, NOW()),
                 payment_method = $3
           WHERE conf_id = $4`,
@@ -6231,6 +6241,7 @@ app.post('/admin/booking/:confId', adminActionLimiter, async function(req, res) 
         `UPDATE confirmed_bookings
             SET data = $1::jsonb,
                 miles = $2,
+                reminder_sent_at = CASE WHEN data->>'date' IS DISTINCT FROM ($1::jsonb)->>'date' THEN NULL ELSE reminder_sent_at END,
                 paid_at = NULL,
                 payment_method = NULL
           WHERE conf_id = $3`,
@@ -6380,9 +6391,95 @@ app.post('/admin/booking/:confId', adminActionLimiter, async function(req, res) 
   res.json({ success: true, notified });
 });
 
+// ── DAY-BEFORE REMINDER EMAIL ─────────────────────────────────
+// Every 30 min: find confirmed, non-cancelled bookings whose inspection date is
+// TOMORROW (Arizona time), once it's 9am or later today, that haven't been
+// reminded yet. Email the buyer a reminder; if the agreement isn't signed,
+// include the Sign Your Agreement button. reminder_sent_at is only set after a
+// successful send, so a temporary failure retries on the next sweep (and stops
+// on its own once the inspection date arrives).
+function buildReminderEmail(row) {
+  const d = row.data || {};
+  const buyer = d.buyer || {};
+  const opCfg = operatorConfig(row.operator || d.operator);
+  const BASE_URL = process.env.RAILWAY_URL || 'https://santanproperty-backend-production.up.railway.app';
+  const token = d.agreementToken;
+  const isSigned = !!row.agreement_signed_at;
+  const agreementUrl = token ? withSig(BASE_URL + '/agreement/' + token, token) : null;
+  const hubUrl = token ? withSig(BASE_URL + '/i/' + token, token) : null;
+
+  const agreementBlock = isSigned
+    ? '<div style="background:#E8F7EE;border-left:4px solid #1ab464;padding:14px 18px;margin:20px 0;border-radius:0 8px 8px 0"><p style="margin:0;color:#085041;"><strong>✓ Your inspection agreement is signed.</strong> You\'re all set.</p></div>'
+    : (agreementUrl
+      ? '<div style="background:#FFF6E5;border-left:4px solid #C9A84C;padding:16px 18px;margin:20px 0;border-radius:0 8px 8px 0"><p style="margin:0 0 12px;color:#2C2C2C;"><strong>Action needed:</strong> your inspection agreement hasn\'t been signed yet. Please sign it before your appointment — your report can\'t be released until it\'s signed.</p><a href="' + agreementUrl + '" style="display:inline-block;background:#1B2D52;color:white;padding:11px 22px;border-radius:6px;text-decoration:none;font-weight:700;font-size:.85rem">Sign Your Agreement →</a></div>'
+      : '');
+
+  return emailWrap(
+    '<h2 style="color:#0F1C35">See You Tomorrow!</h2>'
+    + '<p>Hi ' + escapeHtml(buyer.firstName || 'there') + ', this is a reminder that your home inspection is scheduled for tomorrow.</p>'
+    + '<table style="width:100%;border-collapse:collapse;margin:16px 0">'
+    + '<tr><td style="padding:6px 0;color:#888;width:130px">Property</td><td style="color:#2C2C2C;font-weight:600">' + escapeHtml(d.address || '') + '</td></tr>'
+    + '<tr><td style="padding:6px 0;color:#888">Date</td><td style="color:#2C2C2C;font-weight:600">' + escapeHtml(d.dateFmt || d.date || '') + (d.time ? ' @ ' + escapeHtml(d.time) : '') + '</td></tr>'
+    + '<tr><td style="padding:6px 0;color:#888">Confirmation #</td><td style="color:#2C2C2C;font-weight:600">' + escapeHtml(row.conf_id || '') + '</td></tr>'
+    + '</table>'
+    + agreementBlock
+    + (hubUrl ? '<p style="font-size:.9rem"><a href="' + hubUrl + '" style="color:#1B2D52">View your booking details →</a></p>' : '')
+    + '<p>Need to reschedule or have a question? Call or text <strong>' + opCfg.phone + '</strong>.</p>'
+  );
+}
+
+let _remindersRunning = false;
+async function processDayBeforeReminders() {
+  if (_remindersRunning) return;
+  _remindersRunning = true;
+  try {
+    const due = await pool.query(`
+      SELECT * FROM confirmed_bookings
+      WHERE cancelled_at IS NULL
+        AND reminder_sent_at IS NULL
+        AND data->>'date' ~ '^\\d{4}-\\d{2}-\\d{2}$'
+        AND (data->>'date')::date = (NOW() AT TIME ZONE 'America/Phoenix')::date + 1
+        AND EXTRACT(HOUR FROM (NOW() AT TIME ZONE 'America/Phoenix')) >= 9
+        AND COALESCE(data->'buyer'->>'email', '') <> ''
+      ORDER BY id ASC
+      LIMIT 25
+    `);
+    for (const row of due.rows) {
+      const d = row.data || {};
+      const buyer = d.buyer || {};
+      const opCfg = operatorConfig(row.operator || d.operator);
+      try {
+        // Agreement links depend on a pending_bookings row that's purged after
+        // 48h — re-create it (same as the admin "resend agreement" button) so
+        // the Sign button in this email actually works.
+        if (!row.agreement_signed_at && d.agreementToken) {
+          await dbSet('agree_' + d.agreementToken, { ...d, confId: row.conf_id, agreeToken: d.agreementToken });
+        }
+        await sendEmail(
+          buyer.email,
+          (row.agreement_signed_at ? 'Reminder: Your Inspection Is Tomorrow' : 'Reminder: Inspection Tomorrow — Please Sign Your Agreement')
+            + ' — ' + (d.dateFmt || d.date || '') + ' [' + row.conf_id + ']',
+          buildReminderEmail(row), null, opCfg.replyTo
+        );
+        await pool.query('UPDATE confirmed_bookings SET reminder_sent_at = NOW() WHERE id = $1', [row.id]);
+        console.log('[reminder] sent for ' + row.conf_id + ' → ' + buyer.email + (row.agreement_signed_at ? '' : ' (agreement unsigned)'));
+      } catch (e) {
+        console.error('[reminder] send failed for ' + row.conf_id + ':', e.message);
+      }
+    }
+  } catch (e) {
+    console.error('[reminder] loop error:', e.message);
+  } finally {
+    _remindersRunning = false;
+  }
+}
+
 // ── START ─────────────────────────────────────────────────────
 initDb().then(function() {
   app.listen(PORT, function(){ console.log('San Tan Property Inspections backend on port ' + PORT); });
+  // First reminder sweep 2 min after boot, then every 30 min.
+  setTimeout(processDayBeforeReminders, 2 * 60 * 1000);
+  setInterval(processDayBeforeReminders, 30 * 60 * 1000);
 });
 
 // Process-level safety net — catches anything that escaped route handlers.
