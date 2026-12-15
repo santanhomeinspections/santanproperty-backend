@@ -170,6 +170,88 @@ const app  = express();
 app.set('trust proxy', 1);
 const PORT = process.env.PORT || 3001;
 
+// ── SQUARE PAYMENTS ──────────────────────────────────────────
+// Online payment via Square-hosted "quick pay" links.
+//  - /pay/:token  → creates (or reuses) a Square link for the booking's exact
+//    current price and redirects the client to Square checkout.
+//  - /api/square/webhook → Square tells us a payment completed; we verify the
+//    signature and mark the booking paid (payment_method = 'square').
+//  - REPORT_REQUIRES_PAYMENT=true (env, on BOTH services) holds every report
+//    link behind a "pay to view" page until the booking is marked paid —
+//    by Square automatically, or by you in admin for cash/Zelle/Venmo.
+// Env: SQUARE_PAYMENTS_ENABLED=true, SQUARE_ACCESS_TOKEN, SQUARE_LOCATION_ID, SQUARE_WEBHOOK_SIGNATURE_KEY,
+//      optional SQUARE_WEBHOOK_URL, optional SQUARE_ENVIRONMENT=sandbox.
+const SQUARE_API_BASE = String(process.env.SQUARE_ENVIRONMENT || '').toLowerCase() === 'sandbox'
+  ? 'https://connect.squareupsandbox.com' : 'https://connect.squareup.com';
+const SQUARE_WEBHOOK_URL = process.env.SQUARE_WEBHOOK_URL
+  || 'https://santanproperty-backend-production.up.railway.app/api/square/webhook';
+// SQUARE_PAYMENTS_ENABLED=true is the master switch: until it's set, no Pay
+// buttons appear anywhere and /pay says online payment isn't available.
+function squareConfigured() {
+  return String(process.env.SQUARE_PAYMENTS_ENABLED || '').toLowerCase() === 'true'
+    && !!(process.env.SQUARE_ACCESS_TOKEN && process.env.SQUARE_LOCATION_ID);
+}
+function reportRequiresPayment() {
+  return String(process.env.REPORT_REQUIRES_PAYMENT || '').toLowerCase() === 'true';
+}
+// Online pay + report hold apply to Jaren's bookings only. Jeff runs his own
+// LLC, so his clients never pay into this Square account and his reports are
+// never held by this feature.
+function bookingUsesSquare(rowOrData) {
+  const op = rowOrData && (rowOrData.operator || (rowOrData.data && rowOrData.data.operator));
+  return getOperator(op) === 'jaren';
+}
+function payUrlForToken(token) {
+  const BASE_URL = process.env.RAILWAY_URL || 'https://santanproperty-backend-production.up.railway.app';
+  return token ? withSig(BASE_URL + '/pay/' + token, token) : null;
+}
+
+// Webhook must read the RAW body (signature covers exact bytes), so it is
+// registered before express.json() below.
+app.post('/api/square/webhook', express.raw({ type: '*/*', limit: '1mb' }), async function(req, res) {
+  const key = process.env.SQUARE_WEBHOOK_SIGNATURE_KEY;
+  const raw = Buffer.isBuffer(req.body) ? req.body.toString('utf8') : '';
+  const sigHeader = String(req.get('x-square-hmacsha256-signature') || '');
+  if (!key) { console.warn('[square] webhook received but SQUARE_WEBHOOK_SIGNATURE_KEY not set'); return res.sendStatus(503); }
+  const expected = crypto.createHmac('sha256', key).update(SQUARE_WEBHOOK_URL + raw).digest('base64');
+  const a = Buffer.from(sigHeader), b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    console.warn('[square] webhook signature mismatch — ignored');
+    return res.sendStatus(403);
+  }
+  let evt;
+  try { evt = JSON.parse(raw); } catch (_) { return res.sendStatus(400); }
+  res.sendStatus(200); // acknowledge fast; Square retries on non-2xx
+  try {
+    const payment = evt && evt.data && evt.data.object && evt.data.object.payment;
+    if (!payment || payment.status !== 'COMPLETED' || !payment.order_id) return;
+    const r = await pool.query(
+      `SELECT conf_id, paid_at, data, operator FROM confirmed_bookings
+        WHERE data->'squarePay'->>'orderId' = $1
+           OR COALESCE(data->'squareOrderIds', '[]'::jsonb) ? $1
+        LIMIT 1`,
+      [payment.order_id]
+    );
+    if (!r.rows.length) { console.log('[square] completed payment for unknown order ' + payment.order_id + ' (not a booking link)'); return; }
+    const row = r.rows[0];
+    if (row.paid_at) { console.log('[square] ' + row.conf_id + ' already marked paid'); return; }
+    await pool.query(
+      `UPDATE confirmed_bookings SET paid_at = COALESCE(paid_at, NOW()), payment_method = 'square',
+              data = data || jsonb_build_object('squarePaymentId', $2::text)
+        WHERE conf_id = $1`,
+      [row.conf_id, payment.id || '']
+    );
+    const amt = payment.amount_money ? (payment.amount_money.amount / 100).toFixed(2) : '?';
+    console.log('[square] ' + row.conf_id + ' marked PAID via Square ($' + amt + ')');
+    const d = row.data || {};
+    const who = d.fullName || [d.buyer && d.buyer.firstName, d.buyer && d.buyer.lastName].filter(Boolean).join(' ');
+    const ownerPhone = process.env.OWNER_PHONE;
+    if (ownerPhone) sms(ownerPhone, '💳 Paid online: $' + amt + ' — ' + (who || 'client') + ', ' + (d.address || '') + ' [' + row.conf_id + ']').catch(function(){});
+  } catch (e) {
+    console.error('[square] webhook processing error:', e.message);
+  }
+});
+
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use(cors({
@@ -1274,6 +1356,37 @@ function buildHubPage(booking, row, reportInfo, hubToken) {
     }
   }
 
+  // ── Payment section (Square; Jaren's bookings only) ─────────
+  let paymentSection = '';
+  const usesSquare = !isCancelled && bookingUsesSquare(row || booking) && squareConfigured();
+  const payHeld = usesSquare && reportRequiresPayment() && !isPaid;
+  if (usesSquare) {
+    if (isPaid) {
+      paymentSection = '<div class="section">'
+        + '<h2>Payment</h2>'
+        + '<div class="status-pill status-good">✓ Paid</div>'
+        + '</div>';
+    } else {
+      const payUrl = payUrlForToken(hubToken);
+      paymentSection = '<div class="section section-action">'
+        + '<h2>Pay Your Inspection Fee</h2>'
+        + '<p class="muted">Pay securely online by card, Apple Pay, or Google Pay'
+        + (Number(booking.finalPrice) > 0 ? ' — <strong>$' + escapeHtml(String(booking.finalPrice)) + '</strong>' : '') + '.'
+        + (reportRequiresPayment() ? ' Your report is released as soon as payment is received.' : '') + '</p>'
+        + '<a href="' + escapeHtml(payUrl) + '" class="btn btn-primary">Pay Now</a>'
+        + '</div>';
+    }
+  }
+  // If the report is delivered + signed but still unpaid while the hold is on,
+  // replace the download button with a pay prompt (the PDF link would 402 anyway).
+  if (payHeld && reportState === 'delivered' && isSigned) {
+    reportSection = '<div class="section section-action">'
+      + '<h2>Your Report</h2>'
+      + '<p>Your inspection report is ready! It will be released as soon as your inspection fee is paid.</p>'
+      + '<a href="' + escapeHtml(payUrlForToken(hubToken)) + '" class="btn btn-primary">Pay Now</a>'
+      + '</div>';
+  }
+
   // ── Cancellation policy note (always visible if not cancelled) ──
   const policyNote = isCancelled ? '' : '<p class="footnote">Need to change something? Call/text ' + opPhone + '. Cancellations within 24 hours of the scheduled time may incur a fee.</p>';
 
@@ -1367,6 +1480,7 @@ textarea:focus{border-color:#C9A84C;}
       </div>
     </div>
     ${agreementSection}
+    ${paymentSection}
     ${rescheduleSection}
     ${reportSection}
     ${policyNote}
@@ -2485,7 +2599,13 @@ app.get('/confirm/:token', async function(req, res) {
     + '<tr><td style="padding:6px 0;color:#888">Est. Total</td><td style="color:#C9A84C;font-weight:700">$' + (Number(finalPrice)||0) + escapeHtml(tripLineBuyer) + '</td></tr>'
     + '<tr><td style="padding:6px 0;color:#888">Confirmation</td><td style="color:#C9A84C;font-weight:700">' + escapeHtml(confId) + '</td></tr>'
     + '</table>'
-    + '<p>Payment can be made on inspection day. We accept cash, Venmo, Zelle, or credit/debit card.</p>'
+    + ((bookingUsesSquare(booking) && squareConfigured())
+        ? '<div style="background:#FFF6E5;border-left:4px solid #C9A84C;padding:16px 18px;margin:20px 0;border-radius:0 8px 8px 0">'
+          + '<p style="margin:0 0 12px;color:#2C2C2C;font-size:.9rem">Pay online anytime by card, Apple Pay, or Google Pay. We also accept cash, Venmo, or Zelle on inspection day.'
+          + (reportRequiresPayment() ? ' <strong>Your report is released as soon as payment is received.</strong>' : '') + '</p>'
+          + '<a href="' + payUrlForToken(agreeToken) + '" style="display:inline-block;background:#1B2D52;color:white;padding:11px 22px;border-radius:6px;text-decoration:none;font-weight:700;font-size:.85rem">Pay Now — $' + (Number(finalPrice)||0) + ' →</a>'
+          + '</div>'
+        : '<p>Payment can be made on inspection day. We accept cash, Venmo, Zelle, or credit/debit card.</p>')
     + '<div style="background:#EAF3FB;border-left:4px solid #1B2D52;padding:18px 20px;margin:24px 0;border-radius:0 8px 8px 0">'
     + '<p style="margin:0 0 6px;font-size:.95rem;font-weight:700;color:#1B2D52">Your Inspection Hub</p>'
     + '<p style="margin:0 0 14px;font-size:.86rem;color:#555;line-height:1.6">Open the link below to sign your agreement, request a reschedule, or check the status of your report. Bookmark it — this is your one-stop page for everything.</p>'
@@ -2897,6 +3017,122 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
 </html>`;
 }
 
+// ── SQUARE PAY LINK + PAGES ───────────────────────────────────
+// Simple branded message page (same look as the sign wall).
+function buildInfoPage(title, message, btnHref, btnLabel) {
+  return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>${escapeHtml(title)} — San Tan Property Inspections</title>
+<style>*{margin:0;padding:0;box-sizing:border-box;}body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#0F1C35;min-height:100vh;padding:24px 16px;color:#222;}
+.outer{max-width:480px;margin:60px auto 0;}.logo-bar{border-radius:10px;padding:18px;margin-bottom:16px;text-align:center;}
+.logo-title{font-family:Georgia,serif;font-size:1.05rem;font-weight:700;color:#C9A84C;letter-spacing:2px;}.logo-sub{font-family:Georgia,serif;font-size:.7rem;color:#E8C97A;letter-spacing:4px;margin-top:3px;}
+.card{background:#fff;border-radius:16px;padding:36px 32px;box-shadow:0 28px 70px rgba(0,0,0,.4);text-align:center;}.card h1{font-family:Georgia,serif;color:#1B2D52;font-size:1.25rem;margin-bottom:12px;}
+.card p{color:#666;font-size:.92rem;line-height:1.6;margin-bottom:22px;}.btn{display:inline-block;background:#1B2D52;color:#fff;border-radius:10px;padding:14px 28px;font-size:.95rem;font-weight:700;text-decoration:none;}
+.footnote{color:#8A93A6;font-size:.78rem;text-align:center;margin-top:16px;}</style></head><body><div class="outer">
+<div class="logo-bar"><div class="logo-title">SAN TAN PROPERTY</div><div class="logo-sub">INSPECTIONS</div></div>
+<div class="card"><h1>${escapeHtml(title)}</h1><p>${message}</p>${btnHref ? `<a href="${escapeHtml(btnHref)}" class="btn">${escapeHtml(btnLabel || 'Continue')}</a>` : ''}</div>
+<p class="footnote">Questions? Call or text (480) 618-0805.</p></div></body></html>`;
+}
+
+// Page shown on any report link while the booking is unpaid (only when
+// REPORT_REQUIRES_PAYMENT=true). Clients get a Pay button; agents and other
+// recipients are told it's waiting on the buyer's payment.
+function buildPayWallPage(opts) {
+  const o = opts || {};
+  if (o.isClient === false) {
+    return buildInfoPage('Report Pending Payment',
+      'This inspection report will be available as soon as ' + escapeHtml(o.buyerName || 'the buyer') + '\'s inspection fee is paid. This same link will work then — no need to request a new one.');
+  }
+  return buildInfoPage('Payment Required',
+    'Your inspection report is ready! It will be released as soon as your inspection fee' + (o.amount ? ' of <strong>$' + escapeHtml(String(o.amount)) + '</strong>' : '') + ' is paid. Pay securely online by card, Apple Pay, or Google Pay — your report unlocks right after.',
+    o.payUrl, 'Pay Now');
+}
+
+// Create (or reuse) a Square quick-pay link for this booking's CURRENT price.
+// If the price changed since the last link (e.g. edited in admin), a new link
+// is made; old order ids are kept so a payment on an older link still counts.
+async function getOrCreateSquarePayLink(row) {
+  const d = row.data || {};
+  const cents = Math.round(Number(d.finalPrice) * 100);
+  if (!(cents > 0)) throw new Error('Booking has no price');
+  if (d.squarePay && d.squarePay.url && d.squarePay.amount === cents) return d.squarePay.url;
+
+  const BASE_URL = process.env.RAILWAY_URL || 'https://santanproperty-backend-production.up.railway.app';
+  const token = d.agreementToken;
+  const body = {
+    idempotency_key: crypto.randomUUID(),
+    description: 'Booking ' + (row.conf_id || ''),
+    quick_pay: {
+      name: ('Home Inspection — ' + (d.address || row.conf_id || '')).slice(0, 255),
+      price_money: { amount: cents, currency: 'USD' },
+      location_id: process.env.SQUARE_LOCATION_ID,
+    },
+    payment_note: ('Inspection ' + (row.conf_id || '') + ' — ' + (d.address || '')).slice(0, 500),
+  };
+  if (token) body.checkout_options = { redirect_url: withSig(BASE_URL + '/i/' + token, token) };
+  if (d.buyer && d.buyer.email) body.pre_populated_data = { buyer_email: d.buyer.email };
+
+  const ctl = new AbortController();
+  const t = setTimeout(function(){ ctl.abort(); }, 12000);
+  let resp, json;
+  try {
+    resp = await fetch(SQUARE_API_BASE + '/v2/online-checkout/payment-links', {
+      method: 'POST', signal: ctl.signal,
+      headers: {
+        'Authorization': 'Bearer ' + process.env.SQUARE_ACCESS_TOKEN,
+        'Content-Type': 'application/json',
+        'Square-Version': '2024-10-17',
+      },
+      body: JSON.stringify(body),
+    });
+    json = await resp.json().catch(function(){ return {}; });
+  } finally { clearTimeout(t); }
+  if (!resp.ok || !json.payment_link || !json.payment_link.url) {
+    const msg = (json.errors && json.errors.map(function(e){ return e.code + ': ' + e.detail; }).join('; ')) || ('HTTP ' + resp.status);
+    throw new Error('Square payment link failed — ' + msg);
+  }
+  const pl = json.payment_link;
+  const squarePay = { url: pl.url, id: pl.id, orderId: pl.order_id, amount: cents, createdAt: new Date().toISOString() };
+  await pool.query(
+    `UPDATE confirmed_bookings
+        SET data = data || jsonb_build_object(
+              'squarePay', $2::jsonb,
+              'squareOrderIds', COALESCE(data->'squareOrderIds', '[]'::jsonb) || to_jsonb($3::text))
+      WHERE conf_id = $1`,
+    [row.conf_id, JSON.stringify(squarePay), pl.order_id || '']
+  );
+  console.log('[square] pay link created for ' + row.conf_id + ' ($' + (cents / 100).toFixed(2) + ')');
+  return pl.url;
+}
+
+// Client-facing pay link: /pay/:token?s=sig → Square checkout.
+app.get('/pay/:token', agreementLimiter, async function(req, res) {
+  const token = req.params.token;
+  const sigCheck = verifySignedToken(token, req.query.s);
+  if (!sigCheck.ok) return res.status(403).send('Invalid or expired link.');
+  let row;
+  try {
+    const r = await pool.query(
+      `SELECT conf_id, data, cancelled_at, paid_at, operator FROM confirmed_bookings WHERE data->>'agreementToken' = $1 LIMIT 1`,
+      [token]
+    );
+    row = r.rows[0];
+  } catch (e) { return res.status(500).send('Database error.'); }
+  if (!row || row.cancelled_at) return res.status(404).send(buildInfoPage('Not Found', 'This booking could not be found. Please call or text (480) 618-0805.'));
+  const BASE_URL = process.env.RAILWAY_URL || 'https://santanproperty-backend-production.up.railway.app';
+  const hubUrl = withSig(BASE_URL + '/i/' + token, token);
+  if (row.paid_at) return res.send(buildInfoPage('Already Paid', 'Thank you — this inspection is already paid. Nothing else is needed.', hubUrl, 'View Your Inspection Hub'));
+  if (!bookingUsesSquare(row) || !squareConfigured()) {
+    return res.send(buildInfoPage('Payment', 'Online payment isn\'t available for this booking. Please call or text <strong>' + escapeHtml(operatorConfig(row.operator).phone) + '</strong> to arrange payment.'));
+  }
+  try {
+    const url = await getOrCreateSquarePayLink(row);
+    return res.redirect(302, url);
+  } catch (e) {
+    console.error('[square] /pay failed for ' + row.conf_id + ':', e.message);
+    return res.status(502).send(buildInfoPage('Payment Unavailable', 'We couldn\'t open the payment page just now. Please try again in a minute, or call or text <strong>(480) 618-0805</strong>.'));
+  }
+});
+
 // ── CUSTOMER HUB ──────────────────────────────────────────────
 // Single status page for the client. Linked from the booking confirmation
 // email; replaces having to dig through separate emails for the agreement,
@@ -2999,7 +3235,7 @@ app.get('/i/:token/report.pdf', agreementLimiter, async function(req, res) {
   let row;
   try {
     const r = await pool.query(
-      `SELECT data, cancelled_at, agreement_signed_at FROM confirmed_bookings WHERE data->>'agreementToken' = $1 LIMIT 1`,
+      `SELECT conf_id, data, cancelled_at, agreement_signed_at, paid_at, operator FROM confirmed_bookings WHERE data->>'agreementToken' = $1 LIMIT 1`,
       [token]
     );
     row = r.rows[0];
@@ -3015,6 +3251,11 @@ app.get('/i/:token/report.pdf', agreementLimiter, async function(req, res) {
   if (!row.agreement_signed_at) {
     const signUrl = '/agreement/' + encodeURIComponent(token) + '?s=' + encodeURIComponent(signToken(token));
     return res.status(403).send(buildSignWallPage(signUrl));
+  }
+
+  // Payment hold (only when REPORT_REQUIRES_PAYMENT=true, Jaren's bookings only).
+  if (reportRequiresPayment() && bookingUsesSquare(row) && !row.paid_at) {
+    return res.status(402).send(buildPayWallPage({ isClient: true, payUrl: payUrlForToken(token), amount: row.data && row.data.finalPrice }));
   }
 
   const confId = row.data && row.data.confId;
@@ -3583,7 +3824,7 @@ async function load() {
                 : '')
         );
         // Payment method dropdown — selecting a method auto-marks paid
-        const payOptions = ['cash','card','venmo','zelle']
+        const payOptions = ['cash','card','venmo','zelle','square']
           .map(function(m){ return '<option value="'+m+'"'+(payMethod===m?' selected':'')+'>'+m.charAt(0).toUpperCase()+m.slice(1)+'</option>'; })
           .join('');
         const payDropdown = isCancelled
@@ -4952,7 +5193,7 @@ app.post('/admin/set-payment', adminActionLimiter, async function(req, res) {
   const { confId, method } = req.body;
   if (!confId) return res.status(400).json({ error: 'No confId' });
   if (!(await roleCanTouchBooking(adminRole(req), confId))) return res.status(403).json({ error: 'Forbidden' });
-  const allowed = ['cash', 'card', 'venmo', 'zelle', ''];
+  const allowed = ['cash', 'card', 'venmo', 'zelle', 'square', ''];
   if (!allowed.includes(method)) return res.status(400).json({ error: 'Invalid method' });
   try {
     if (method) {
@@ -5688,6 +5929,7 @@ button[type=submit]:disabled{background:#888;cursor:not-allowed;}
             <option value="card"${paymentMethod === 'card' ? ' selected' : ''}>Paid · Card</option>
             <option value="venmo"${paymentMethod === 'venmo' ? ' selected' : ''}>Paid · Venmo</option>
             <option value="zelle"${paymentMethod === 'zelle' ? ' selected' : ''}>Paid · Zelle</option>
+            <option value="square"${paymentMethod === 'square' ? ' selected' : ''}>Paid · Square (online)</option>
             <option value="__paid_other"${isPaid && !paymentMethod ? ' selected' : ''}>Paid · Other</option>
           </select>
         </div>
@@ -6423,6 +6665,11 @@ function buildReminderEmail(row) {
     + '<tr><td style="padding:6px 0;color:#888">Confirmation #</td><td style="color:#2C2C2C;font-weight:600">' + escapeHtml(row.conf_id || '') + '</td></tr>'
     + '</table>'
     + agreementBlock
+    + ((!row.paid_at && bookingUsesSquare(row) && squareConfigured() && token)
+        ? '<div style="background:#EAF3FB;border-left:4px solid #1B2D52;padding:16px 18px;margin:20px 0;border-radius:0 8px 8px 0"><p style="margin:0 0 12px;color:#2C2C2C;">Save time tomorrow — pay your inspection fee online now by card, Apple Pay, or Google Pay.'
+          + (reportRequiresPayment() ? ' Your report is released as soon as payment is received.' : '') + '</p>'
+          + '<a href="' + payUrlForToken(token) + '" style="display:inline-block;background:#1B2D52;color:white;padding:11px 22px;border-radius:6px;text-decoration:none;font-weight:700;font-size:.85rem">Pay Now' + (Number(d.finalPrice) > 0 ? ' — $' + Number(d.finalPrice) : '') + ' →</a></div>'
+        : '')
     + (hubUrl ? '<p style="font-size:.9rem"><a href="' + hubUrl + '" style="color:#1B2D52">View your booking details →</a></p>' : '')
     + '<p>Need to reschedule or have a question? Call or text <strong>' + opCfg.phone + '</strong>.</p>'
   );
