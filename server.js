@@ -1988,6 +1988,25 @@ h2{font-size:11pt;color:#1B2D52;margin:18px 0 4px;}
 // ── ROUTES ────────────────────────────────────────────────────
 app.get('/api/health', function(req, res){ res.json({ status:'ok', ts: new Date().toISOString() }); });
 
+// ── RETURNING AGENT LOOKUP (booking form) ─────────────────────
+// When someone types an agent email or full cell number that matches an agent
+// from a past booking, the form fills in the rest. Exact matches only, and
+// rate-limited, so it can't be used to browse your agent list.
+const agentLookupLimiter = rateLimit({ windowMs: 10 * 60 * 1000, max: 20, standardHeaders: true, legacyHeaders: false });
+app.get('/api/agent-lookup', agentLookupLimiter, async function(req, res) {
+  const email = String(req.query.email || '').trim().toLowerCase().slice(0, 200);
+  const digits = String(req.query.phone || '').replace(/\D/g, '').slice(-10);
+  if (!(email && isValidEmail(email)) && digits.length !== 10) return res.json({ found: false });
+  try {
+    const r = email && isValidEmail(email)
+      ? await pool.query(`SELECT name, brokerage, phone, email FROM saved_contacts WHERE type = 'agent' AND LOWER(email) = $1 ORDER BY last_used_at DESC LIMIT 1`, [email])
+      : await pool.query(`SELECT name, brokerage, phone, email FROM saved_contacts WHERE type = 'agent' AND right(regexp_replace(COALESCE(phone,''), '\\D', '', 'g'), 10) = $1 ORDER BY last_used_at DESC LIMIT 1`, [digits]);
+    if (!r.rows.length || !r.rows[0].name) return res.json({ found: false });
+    const a = r.rows[0];
+    res.json({ found: true, name: a.name, brokerage: a.brokerage || '', phone: a.phone || '', email: a.email || '' });
+  } catch (e) { res.json({ found: false }); }
+});
+
 app.get('/api/availability', async function(req, res) {
   const date = req.query.date;
   if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date))
@@ -5016,9 +5035,11 @@ app.post('/admin/create-inspection', adminActionLimiter, async function(req, res
       const token = uuidv4();
       await dbSet(token, bookingData);
       await pool.query('UPDATE pending_bookings SET operator = $1 WHERE token = $2', [opId, token]);
-      const BASE_URL = process.env.RAILWAY_URL || 'https://santanproperty-backend-production.up.railway.app';
+      // Server-to-itself call: go straight to Railway, never through the
+      // public domain (Cloudflare could challenge a server request).
+      const INTERNAL_BASE = 'http://127.0.0.1:' + (process.env.PORT || 3001);
       const sig = signToken(token);
-      const confirmResp = await fetch(BASE_URL + '/confirm/' + token + '?step=2&s=' + sig, {
+      const confirmResp = await fetch(INTERNAL_BASE + '/confirm/' + token + '?step=2&s=' + sig, {
         headers: { 'x-internal-request': '1' },
       });
       if (!confirmResp.ok) {

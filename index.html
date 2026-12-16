@@ -1290,6 +1290,33 @@ window.addEventListener('scroll',function(){
 
 function showToast(msg,isErr=false){const t=document.getElementById('toast');t.textContent=msg;t.className='toast'+(isErr?' err':'');void t.offsetWidth;t.classList.add('show');setTimeout(()=>t.classList.remove('show'),3800);}
 document.querySelectorAll('a[href^="#"]').forEach(a=>{a.addEventListener('click',function(e){var href=this.getAttribute('href');if(href==='#privacy-policy'||href==='#terms-and-conditions'||href==='#inspection-agreement')return;const t=document.querySelector(href);if(t){e.preventDefault();t.scrollIntoView({behavior:'smooth'});document.getElementById('navLinks').classList.remove('open');}});});
+
+// ── Returning agents: typing a known agent's email or cell fills the rest ──
+(function(){
+  function wire(pre){
+    const f={name:document.getElementById(pre+'Name'),brok:document.getElementById(pre+'Brok'),phone:document.getElementById(pre+'Phone'),email:document.getElementById(pre+'Email')};
+    if(!f.email||!f.phone)return;
+    let last='';
+    async function look(kind){
+      const v=f[kind].value.trim();
+      if(!v)return;
+      if(kind==='email'&&!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v))return;
+      if(kind==='phone'&&v.replace(/\D/g,'').length<10)return;
+      const key=kind+':'+v.toLowerCase(); if(key===last)return; last=key;
+      try{
+        const r=await fetch(API+'/agent-lookup?'+kind+'='+encodeURIComponent(v));
+        const a=await r.json(); if(!a||!a.found)return;
+        const fill=(el,val)=>{if(el&&!el.value.trim()&&val){el.value=val;el.style.background='#FFF8E6';}};
+        fill(f.name,a.name);fill(f.brok,a.brokerage);fill(f.phone,a.phone);fill(f.email,a.email);
+        let note=document.getElementById(pre+'Welcome');
+        if(!note){note=document.createElement('div');note.id=pre+'Welcome';note.style.cssText='font-size:.8rem;color:#7A6420;background:#FFF8E6;border-radius:6px;padding:7px 10px;margin-top:4px';f.email.closest('.csec').appendChild(note);}
+        note.textContent='✓ Found '+(a.name||'this agent')+' in our records and filled in their info — please double-check it’s current.';
+      }catch(e){}
+    }
+    ['email','phone'].forEach(k=>{f[k].addEventListener('blur',()=>look(k));f[k].addEventListener('change',()=>look(k));});
+  }
+  wire('ba');wire('sa');
+})();
 </script>
 
 <div id="inspection-agreement" style="display:none;max-width:800px;margin:80px auto;padding:40px;font-family:Georgia,serif;color:#333;line-height:1.8;">
