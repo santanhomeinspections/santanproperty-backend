@@ -279,12 +279,14 @@ app.post('/api/resend/webhook', express.raw({ type: '*/*', limit: '1mb' }), asyn
   res.sendStatus(200);
   try {
     const map = { 'email.sent': 'sent', 'email.delivered': 'delivered', 'email.delivery_delayed': 'delayed',
-                  'email.bounced': 'bounced', 'email.complained': 'complained', 'email.failed': 'failed' };
+                  'email.bounced': 'bounced', 'email.complained': 'complained', 'email.failed': 'failed',
+                  'email.suppressed': 'bounced' };
     const status = map[evt.type];
     const emailId = evt.data && evt.data.email_id;
     if (!status || !emailId) return;
     const detail = (evt.data.bounce && (evt.data.bounce.message || evt.data.bounce.subType || evt.data.bounce.type))
-      || (evt.data.failed && evt.data.failed.reason) || null;
+      || (evt.data.failed && evt.data.failed.reason)
+      || (evt.type === 'email.suppressed' ? 'Not sent: this address bounced or complained before, so Resend blocks it' : null);
     const cur = await pool.query('SELECT id, status, to_addr, subject FROM message_log WHERE provider_id = $1 LIMIT 1', [emailId]);
     if (!cur.rows.length) return; // not one of ours (or sent before logging existed)
     const row = cur.rows[0];
