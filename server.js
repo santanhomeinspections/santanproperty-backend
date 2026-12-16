@@ -11,6 +11,7 @@ const { google } = require('googleapis');
 const { v4: uuidv4 } = require('uuid');
 const { Pool }   = require('pg');
 const crypto     = require('crypto');
+const path       = require('path');
 
 // ── HMAC LINK SIGNING ─────────────────────────────────────────
 // Adds an ?s= query param to action URLs (confirm/cancel/agreement).
@@ -413,6 +414,43 @@ function slotToMins(slot) {
   if (period === 'PM' && h !== 12) h += 12;
   if (period === 'AM' && h === 12) h = 0;
   return h * 60 + m;
+}
+
+// ── ADD TO CALENDAR ───────────────────────────────────────────
+// Start/end of the inspection in UTC (Arizona is always UTC-7, no DST).
+function inspectionTimesUtc(d) {
+  if (!d || !d.date || !d.time || !/^\d{4}-\d{2}-\d{2}$/.test(d.date)) return null;
+  let mins;
+  try { mins = slotToMins(String(d.time)); } catch (_) { return null; }
+  if (!Number.isFinite(mins)) return null;
+  const start = new Date(`${d.date}T${String(Math.floor(mins / 60)).padStart(2, '0')}:${String(mins % 60).padStart(2, '0')}:00-07:00`);
+  if (isNaN(start.getTime())) return null;
+  const end = new Date(start.getTime() + (Number(d.totalMins) || 120) * 60000);
+  const fmt = (dt) => dt.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+  return { start, end, s: fmt(start), e: fmt(end) };
+}
+function googleCalendarUrl(d, hubUrl) {
+  const t = inspectionTimesUtc(d);
+  if (!t) return null;
+  const details = 'Home inspection with San Tan Property Inspections.' + (d.confId ? '\nConfirmation #: ' + d.confId : '') + (hubUrl ? '\nYour inspection hub: ' + hubUrl : '') + '\nQuestions? Call or text ' + operatorConfig(d.operator).phone + '.';
+  return 'https://calendar.google.com/calendar/render?action=TEMPLATE'
+    + '&text=' + encodeURIComponent('Home Inspection — ' + (d.address || ''))
+    + '&dates=' + t.s + '/' + t.e
+    + '&details=' + encodeURIComponent(details)
+    + '&location=' + encodeURIComponent(d.address || '');
+}
+function icsUrlForToken(token) {
+  const BASE_URL = process.env.RAILWAY_URL || 'https://santanproperty-backend-production.up.railway.app';
+  return token ? withSig(BASE_URL + '/i/' + token + '/calendar.ics', token) : null;
+}
+// Two links: Google Calendar, and an .ics file (Apple Calendar / Outlook / phones).
+function calendarButtonsEmailHtml(d, token, hubUrl) {
+  const g = googleCalendarUrl(d, hubUrl), ics = icsUrlForToken(token);
+  if (!g || !ics) return '';
+  const btn = 'display:inline-block;background:#fff;color:#1B2D52;border:1.5px solid #1B2D52;padding:9px 16px;border-radius:6px;text-decoration:none;font-weight:700;font-size:.82rem;margin:4px 6px 4px 0';
+  return '<p style="margin:18px 0 6px;font-size:.86rem;color:#555">Add it to your calendar:</p>'
+    + '<a href="' + g + '" style="' + btn + '">📅 Google Calendar</a>'
+    + '<a href="' + ics + '" style="' + btn + '">📅 Apple / Outlook</a>';
 }
 
 // ── OPERATORS ─────────────────────────────────────────────────
@@ -1356,6 +1394,21 @@ function buildHubPage(booking, row, reportInfo, hubToken) {
     }
   }
 
+  // ── Add to calendar (upcoming, not cancelled) ───────────────
+  let calendarSection = '';
+  if (!isCancelled && !inspectionPast) {
+    const hubSelf = withSig((process.env.RAILWAY_URL || 'https://santanproperty-backend-production.up.railway.app') + '/i/' + hubToken, hubToken);
+    const gUrl = googleCalendarUrl(Object.assign({}, booking, { confId }), hubSelf);
+    const icsUrl = icsUrlForToken(hubToken);
+    if (gUrl && icsUrl) {
+      calendarSection = '<div class="section">'
+        + '<h2>Add to Your Calendar</h2>'
+        + '<a href="' + escapeHtml(gUrl) + '" class="btn btn-secondary" target="_blank" rel="noopener" style="margin:4px 6px 4px 0">📅 Google Calendar</a>'
+        + '<a href="' + escapeHtml(icsUrl) + '" class="btn btn-secondary" style="margin:4px 6px 4px 0">📅 Apple / Outlook</a>'
+        + '</div>';
+    }
+  }
+
   // ── Payment section (Square; Jaren's bookings only) ─────────
   let paymentSection = '';
   const usesSquare = !isCancelled && bookingUsesSquare(row || booking) && squareConfigured();
@@ -1481,6 +1534,7 @@ textarea:focus{border-color:#C9A84C;}
     </div>
     ${agreementSection}
     ${paymentSection}
+    ${calendarSection}
     ${rescheduleSection}
     ${reportSection}
     ${policyNote}
@@ -2390,7 +2444,28 @@ app.get('/', function(req, res) {
     // Bare admin subdomain → send to the login page (or dashboard if already in).
     return res.redirect(302, '/admin');
   }
+  // Main site (santanpropertyinspections.com / www.) served from Railway, so
+  // the whole domain — homepage AND every client link (/i/, /pay/, /agreement/,
+  // /confirm/…) — can live on one host. Previously the homepage only lived on
+  // GitHub Pages, which is why dynamic links 404'd on the bare domain.
+  if (isMainSiteHost(host)) {
+    res.set('Cache-Control', 'public, max-age=300');
+    return res.sendFile(path.join(__dirname, 'index.html'));
+  }
   return res.status(404).send('Not found.');
+});
+
+// Public files the homepage uses — explicit list on purpose (never serve the
+// repo folder itself, which holds server.js and the agreement .docx).
+function isMainSiteHost(host) {
+  const h = String(host || '').toLowerCase().split(':')[0];
+  return h === 'santanpropertyinspections.com' || h === 'www.santanpropertyinspections.com';
+}
+['logo-gold.jpg', 'logo-navy.jpg', 'jaren-family.jpg', 'sample-inspection-report.pdf', 'robots.txt', 'sitemap.xml', 'SanTan_Inspection_Agreement.docx'].forEach(function(file) {
+  app.get('/' + file, function(req, res) {
+    res.set('Cache-Control', 'public, max-age=86400');
+    res.sendFile(path.join(__dirname, file));
+  });
 });
 
 // ── CONFIRM BOOKING ───────────────────────────────────────────
@@ -2612,6 +2687,7 @@ app.get('/confirm/:token', async function(req, res) {
     + '<a href="' + hubUrl + '" style="display:inline-block;background:#1B2D52;color:white;padding:13px 26px;border-radius:6px;text-decoration:none;font-weight:700;font-size:.9rem">View Your Inspection Hub →</a>'
     + '<p style="margin:14px 0 0;font-size:.78rem;color:#888;line-height:1.5"><strong style="color:#7a4a00">Action needed:</strong> your inspection agreement must be signed before the report can be released. The hub above will walk you through it.</p>'
     + '</div>'
+    + calendarButtonsEmailHtml({ date, time, totalMins, address, confId, operator: booking.operator }, agreeToken, hubUrl)
     + '<p>Your report will be delivered the <strong>same day</strong> as your inspection.</p>'
     + '<p>Questions? Call/text <strong>' + opCfg.phone + '</strong></p>'
   );
@@ -3181,6 +3257,41 @@ app.get('/i/:token', agreementLimiter, async function(req, res) {
 // Why this exists: clients sometimes lose their original confirmation email
 // and need their agreement again. Without this route they'd have to email
 // Jaren to ask for a copy. The hub now self-serves it.
+app.get('/i/:token/calendar.ics', agreementLimiter, async function(req, res) {
+  const token = req.params.token;
+  const sigCheck = verifySignedToken(token, req.query.s);
+  if (!sigCheck.ok) return res.status(403).send('Invalid or expired link.');
+  let row;
+  try {
+    const r = await pool.query(`SELECT conf_id, data, cancelled_at FROM confirmed_bookings WHERE data->>'agreementToken' = $1 LIMIT 1`, [token]);
+    row = r.rows[0];
+  } catch (e) { return res.status(500).send('Database error.'); }
+  if (!row || row.cancelled_at) return res.status(404).send('Not found.');
+  const d = Object.assign({}, row.data || {}, { confId: row.conf_id });
+  const t = inspectionTimesUtc(d);
+  if (!t) return res.status(404).send('No date on this booking yet.');
+  const BASE_URL = process.env.RAILWAY_URL || 'https://santanproperty-backend-production.up.railway.app';
+  const hubUrl = withSig(BASE_URL + '/i/' + token, token);
+  const icsEsc = (v) => String(v || '').replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/([,;])/g, '\\$1');
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+  const fold = (line) => { const out = []; let l = line; while (l.length > 74) { out.push(l.slice(0, 74)); l = ' ' + l.slice(74); } out.push(l); return out.join('\r\n'); };
+  const lines = [
+    'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//San Tan Property Inspections//Booking//EN', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH',
+    'BEGIN:VEVENT',
+    'UID:' + row.conf_id + '@santanpropertyinspections.com',
+    'DTSTAMP:' + stamp, 'DTSTART:' + t.s, 'DTEND:' + t.e,
+    'SUMMARY:' + icsEsc('Home Inspection — ' + (d.address || '')),
+    'LOCATION:' + icsEsc(d.address || ''),
+    'DESCRIPTION:' + icsEsc('Home inspection with San Tan Property Inspections.\nConfirmation #: ' + row.conf_id + '\nYour inspection hub: ' + hubUrl + '\nQuestions? Call or text ' + operatorConfig(row.data && row.data.operator).phone + '.'),
+    'STATUS:CONFIRMED',
+    'BEGIN:VALARM', 'ACTION:DISPLAY', 'DESCRIPTION:Home inspection in 1 hour', 'TRIGGER:-PT1H', 'END:VALARM',
+    'END:VEVENT', 'END:VCALENDAR',
+  ];
+  res.set('Content-Type', 'text/calendar; charset=utf-8');
+  res.set('Content-Disposition', 'attachment; filename="inspection-' + String(row.conf_id).replace(/[^A-Za-z0-9-]/g, '') + '.ics"');
+  res.send(lines.map(fold).join('\r\n') + '\r\n');
+});
+
 app.get('/i/:token/agreement.pdf', agreementLimiter, async function(req, res) {
   const token = req.params.token;
   const sigCheck = verifySignedToken(token, req.query.s);
@@ -6670,6 +6781,7 @@ function buildReminderEmail(row) {
           + (reportRequiresPayment() ? ' Your report is released as soon as payment is received.' : '') + '</p>'
           + '<a href="' + payUrlForToken(token) + '" style="display:inline-block;background:#1B2D52;color:white;padding:11px 22px;border-radius:6px;text-decoration:none;font-weight:700;font-size:.85rem">Pay Now' + (Number(d.finalPrice) > 0 ? ' — $' + Number(d.finalPrice) : '') + ' →</a></div>'
         : '')
+    + calendarButtonsEmailHtml(Object.assign({}, d, { confId: row.conf_id, operator: row.operator || d.operator }), token, hubUrl)
     + (hubUrl ? '<p style="font-size:.9rem"><a href="' + hubUrl + '" style="color:#1B2D52">View your booking details →</a></p>' : '')
     + '<p>Need to reschedule or have a question? Call or text <strong>' + opCfg.phone + '</strong>.</p>'
   );
