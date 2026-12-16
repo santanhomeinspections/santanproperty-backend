@@ -4544,6 +4544,62 @@ app.post('/admin/contacts-delete', adminActionLimiter, async function(req, res) 
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// ── Messages page helpers: put a name + role on each address/number ──
+function contactKey(v) {
+  const t = String(v || '').trim().toLowerCase();
+  if (!t) return null;
+  if (t.includes('@')) return 'e:' + t;
+  const d = t.replace(/\D/g, '');
+  return d.length >= 10 ? 'p:' + d.slice(-10) : null;
+}
+function prettyPhone(v) {
+  const d = String(v || '').replace(/\D/g, '').slice(-10);
+  return d.length === 10 ? '(' + d.slice(0, 3) + ') ' + d.slice(3, 6) + '-' + d.slice(6) : String(v || '');
+}
+async function buildRecipientDirectory() {
+  const byKey = {}, byConfKey = {};
+  const put = (v, info, conf) => {
+    const k = contactKey(v); if (!k || !info.name) return;
+    if (conf) byConfKey[conf + '|' + k] = info;
+    if (!byKey[k]) byKey[k] = Object.assign({ conf: conf || null }, info); // newest booking wins
+  };
+  const ownerPhone = contactKey(process.env.OWNER_PHONE), ownerEmail = contactKey(process.env.OWNER_EMAIL || 'santanpropertyinspections@gmail.com');
+  if (ownerPhone) byKey[ownerPhone] = { name: 'You', role: 'Owner' };
+  if (ownerEmail) byKey[ownerEmail] = { name: 'You', role: 'Owner' };
+  const b = await pool.query('SELECT conf_id, data FROM confirmed_bookings ORDER BY confirmed_at DESC LIMIT 3000');
+  for (const row of b.rows) {
+    const d = row.data || {};
+    const buyerName = [d.buyer && d.buyer.firstName, d.buyer && d.buyer.lastName].filter(Boolean).join(' ') || d.fullName;
+    if (d.buyer) { put(d.buyer.email, { name: buyerName, role: 'Client' }, row.conf_id); put(d.buyer.phone, { name: buyerName, role: 'Client' }, row.conf_id); }
+    if (d.buyerAgent) { put(d.buyerAgent.email, { name: d.buyerAgent.name, role: "Buyer's agent" }, row.conf_id); put(d.buyerAgent.phone, { name: d.buyerAgent.name, role: "Buyer's agent" }, row.conf_id); }
+    if (d.sellerAgent) { put(d.sellerAgent.email, { name: d.sellerAgent.name, role: 'Listing agent' }, row.conf_id); put(d.sellerAgent.phone, { name: d.sellerAgent.name, role: 'Listing agent' }, row.conf_id); }
+  }
+  try {
+    const c = await pool.query('SELECT type, name, phone, email FROM saved_contacts');
+    for (const r of c.rows) {
+      const info = { name: r.name, role: r.type === 'agent' ? 'Agent' : 'Client' };
+      [r.email, r.phone].forEach(v => { const k = contactKey(v); if (k && info.name && !byKey[k]) byKey[k] = info; });
+    }
+  } catch (_) {}
+  return { byKey, byConfKey };
+}
+function recipientCellHtml(list, conf, who) {
+  const parts = String(list || '').split(',').map(x => x.trim()).filter(Boolean);
+  if (!parts.length) return '—';
+  return parts.map(function(v) {
+    const k = contactKey(v);
+    const info = k && ((conf && who.byConfKey[conf + '|' + k]) || who.byKey[k]);
+    const shown = v.includes('@') ? escapeHtml(v).replace('@', '@<wbr>') : escapeHtml(prettyPhone(v));
+    return '<div class="rcp">'
+      + (info ? '<div><span class="rcp-name">' + escapeHtml(info.name) + '</span><span class="rcp-role">' + escapeHtml(info.role) + '</span></div>' : '')
+      + '<div class="' + (info ? 'rcp-addr' : 'rcp-name') + '">' + shown + '</div></div>';
+  }).join('');
+}
+function recipientConf(list, who) {
+  const k = contactKey(String(list || '').split(',')[0]);
+  return k && who.byKey[k] && who.byKey[k].conf;
+}
+
 // ── ADMIN: MESSAGES (every email + text, both services) ──────
 app.get('/admin/messages', adminAuthLimiter, async function(req, res) {
   if (!checkAdmin(req)) return res.redirect('/admin/login');
@@ -4551,13 +4607,30 @@ app.get('/admin/messages', adminAuthLimiter, async function(req, res) {
   const show = ['problems', 'email', 'sms'].includes(req.query.show) ? req.query.show : 'all';
   const q = String(req.query.q || '').trim().slice(0, 100);
   let rows = [], problems30 = 0, total30 = 0, tracking = false;
+  // Who is each address/number? Match against bookings and saved contacts.
+  let who = { byKey: {}, byConfKey: {} };
+  try { who = await buildRecipientDirectory(); } catch (e) { console.error('messages directory:', e.message); }
   try {
     const where = [];
     const params = [];
     if (show === 'email') where.push(`channel = 'email'`);
     if (show === 'sms') where.push(`channel = 'sms'`);
     if (show === 'problems') where.push(`(NOT ok OR status IN ('bounced','complained','failed'))`);
-    if (q) { params.push('%' + q.toLowerCase() + '%'); where.push(`(LOWER(COALESCE(to_addr,'')) LIKE $1 OR LOWER(COALESCE(body,'')) LIKE $1 OR LOWER(COALESCE(conf_id,'')) LIKE $1)`); }
+    if (q) {
+      params.push('%' + q.toLowerCase() + '%');
+      const ors = [`LOWER(COALESCE(to_addr,'')) LIKE $1`, `LOWER(COALESCE(cc_addr,'')) LIKE $1`, `LOWER(COALESCE(body,'')) LIKE $1`, `LOWER(COALESCE(conf_id,'')) LIKE $1`];
+      const digits = q.replace(/\D/g, '');
+      if (digits.length >= 4) { params.push('%' + digits + '%'); ors.push(`regexp_replace(COALESCE(to_addr,''), '\\D', '', 'g') LIKE $` + params.length); }
+      // Search by person's name: find their emails/numbers in bookings + contacts.
+      const ql = q.toLowerCase(), hits = [];
+      Object.keys(who.byKey).forEach(function(k) { const i = who.byKey[k]; if (i.name && i.name.toLowerCase().includes(ql)) hits.push(k); });
+      Object.keys(who.byConfKey).forEach(function(ck) { const i = who.byConfKey[ck]; if (i.name && i.name.toLowerCase().includes(ql)) hits.push(ck.split('|')[1]); });
+      const emails = [...new Set(hits.filter(k => k.startsWith('e:')).map(k => k.slice(2)))].slice(0, 50);
+      const phones = [...new Set(hits.filter(k => k.startsWith('p:')).map(k => k.slice(2)))].slice(0, 50);
+      emails.forEach(function(e) { params.push('%' + e + '%'); ors.push(`LOWER(COALESCE(to_addr,'')) LIKE $` + params.length); });
+      phones.forEach(function(d) { params.push('%' + d); ors.push(`regexp_replace(COALESCE(to_addr,''), '\\D', '', 'g') LIKE $` + params.length); });
+      where.push('(' + ors.join(' OR ') + ')');
+    }
     const r = await pool.query(`
       SELECT * FROM (
         SELECT 'email' AS channel, id, sent_at, to_addr, cc_addr, subject AS body, kind, conf_id, source, ok, error, status, status_at, status_detail
@@ -4597,12 +4670,12 @@ app.get('/admin/messages', adminAuthLimiter, async function(req, res) {
     return '<tr' + (isProblem ? ' class="prob"' : '') + '>'
       + '<td class="nw">' + fmt(m.sent_at) + '</td>'
       + '<td><span class="ch ch-' + m.channel + '">' + (m.channel === 'sms' ? 'Text' : 'Email') + '</span><div class="kind">' + escapeHtml(m.kind || '') + '</div></td>'
-      + '<td class="to">' + escapeHtml(m.to_addr || '—') + (m.cc_addr ? '<div class="kind">cc ' + escapeHtml(m.cc_addr) + '</div>' : '') + '</td>'
+      + '<td class="to">' + recipientCellHtml(m.to_addr, m.conf_id, who) + (m.cc_addr ? '<div class="kind">cc</div>' + recipientCellHtml(m.cc_addr, m.conf_id, who) : '') + '</td>'
       + '<td><span class="badge ' + st[1] + '" title="' + escapeHtml(st[2]) + '">' + st[0] + '</span>'
         + (m.status_at && m.status !== 'sent' && m.status !== 'failed' ? '<div class="kind">' + fmt(m.status_at) + '</div>' : '')
         + (detail ? '<div class="resc-msg">' + escapeHtml(String(detail).slice(0, 200)) + '</div>' : '') + '</td>'
       + '<td class="msg">' + escapeHtml(bodyText.length > 160 ? bodyText.slice(0, 160) + '…' : bodyText) + '</td>'
-      + '<td class="agent">' + escapeHtml(m.conf_id || '') + '</td>'
+      + '<td class="agent">' + escapeHtml(m.conf_id || recipientConf(m.to_addr, who) || '') + '</td>'
       + '</tr>';
   }).join('') : '<tr><td colspan="6" class="empty">' + (show === 'problems' ? 'No problems. Everything went out.' : 'Nothing logged yet. Emails are tracked from this update forward; texts go back further.') + '</td></tr>';
 
@@ -4633,7 +4706,8 @@ table{width:100%;border-collapse:collapse;min-width:820px}
 th{padding:10px 14px;text-align:left;font-size:.7rem;text-transform:uppercase;letter-spacing:1px;color:#4A5A7A;border-bottom:1px solid #243660;white-space:nowrap;}
 td{padding:11px 14px;font-size:.82rem;border-bottom:1px solid #162240;vertical-align:top;}
 tr.prob td{background:rgba(192,57,43,.08)}
-.nw{white-space:nowrap}.to{word-break:break-all;max-width:220px}.msg{max-width:380px;color:#D7DEEA}
+.nw{white-space:nowrap}.to{min-width:210px;max-width:260px}
+.rcp{margin-bottom:6px}.rcp:last-child{margin-bottom:0}.rcp-name{color:#fff;font-weight:600}.rcp-role{font-size:.68rem;color:#C9A84C;text-transform:uppercase;letter-spacing:.5px;margin-left:6px}.rcp-addr{font-size:.78rem;color:#8A9AB5;overflow-wrap:anywhere}.msg{max-width:380px;color:#D7DEEA}
 .kind{font-size:.72rem;color:#8A9AB5;margin-top:3px}
 .agent{font-size:.78rem;color:#8A9AB5;white-space:nowrap}
 .ch{font-size:.68rem;font-weight:700;padding:2px 7px;border-radius:5px;text-transform:uppercase}
