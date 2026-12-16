@@ -253,6 +253,53 @@ app.post('/api/square/webhook', express.raw({ type: '*/*', limit: '1mb' }), asyn
   }
 });
 
+// ── RESEND DELIVERY WEBHOOK ──────────────────────────────────
+// Resend reports what happened to each email (delivered / bounced / marked as
+// spam / delayed). Signed with Svix; secret is RESEND_WEBHOOK_SECRET
+// ("whsec_…" from Resend → Webhooks). Inert until that variable is set.
+const EMAIL_STATUS_RANK = { sent: 1, delayed: 2, delivered: 3, bounced: 4, complained: 4, failed: 4 };
+app.post('/api/resend/webhook', express.raw({ type: '*/*', limit: '1mb' }), async function(req, res) {
+  const secret = process.env.RESEND_WEBHOOK_SECRET;
+  if (!secret) return res.sendStatus(503);
+  const raw = Buffer.isBuffer(req.body) ? req.body.toString('utf8') : '';
+  const id = String(req.get('svix-id') || ''), ts = String(req.get('svix-timestamp') || ''), sigs = String(req.get('svix-signature') || '');
+  if (!id || !ts || !sigs) return res.sendStatus(400);
+  if (Math.abs(Date.now() / 1000 - Number(ts)) > 5 * 60) return res.sendStatus(400); // replay guard
+  let key;
+  try { key = Buffer.from(secret.replace(/^whsec_/, ''), 'base64'); } catch (_) { return res.sendStatus(500); }
+  const expected = crypto.createHmac('sha256', key).update(id + '.' + ts + '.' + raw).digest('base64');
+  const match = sigs.split(' ').some(function(part) {
+    const sig = part.split(',')[1] || '';
+    const a = Buffer.from(sig), b = Buffer.from(expected);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  });
+  if (!match) { console.warn('[resend] webhook signature mismatch — ignored'); return res.sendStatus(403); }
+  let evt;
+  try { evt = JSON.parse(raw); } catch (_) { return res.sendStatus(400); }
+  res.sendStatus(200);
+  try {
+    const map = { 'email.sent': 'sent', 'email.delivered': 'delivered', 'email.delivery_delayed': 'delayed',
+                  'email.bounced': 'bounced', 'email.complained': 'complained', 'email.failed': 'failed' };
+    const status = map[evt.type];
+    const emailId = evt.data && evt.data.email_id;
+    if (!status || !emailId) return;
+    const detail = (evt.data.bounce && (evt.data.bounce.message || evt.data.bounce.subType || evt.data.bounce.type))
+      || (evt.data.failed && evt.data.failed.reason) || null;
+    const cur = await pool.query('SELECT id, status, to_addr, subject FROM message_log WHERE provider_id = $1 LIMIT 1', [emailId]);
+    if (!cur.rows.length) return; // not one of ours (or sent before logging existed)
+    const row = cur.rows[0];
+    // Events can arrive out of order — never downgrade (e.g. delivered → sent).
+    if ((EMAIL_STATUS_RANK[status] || 0) < (EMAIL_STATUS_RANK[row.status] || 0)) return;
+    await pool.query('UPDATE message_log SET status = $1, status_at = NOW(), status_detail = COALESCE($2, status_detail) WHERE id = $3',
+      [status, detail ? String(detail).slice(0, 500) : null, row.id]);
+    if ((status === 'bounced' || status === 'complained') && process.env.OWNER_PHONE) {
+      sms(process.env.OWNER_PHONE, (status === 'bounced' ? '📧 Email BOUNCED' : '📧 Email marked as SPAM') + ': ' + (row.to_addr || '') + ' — "' + String(row.subject || '').slice(0, 70) + '". Check the address in admin → Messages.').catch(function(){});
+    }
+  } catch (e) {
+    console.error('[resend] webhook processing error:', e.message);
+  }
+});
+
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use(cors({
@@ -349,6 +396,28 @@ async function initDb() {
         sent_at     TIMESTAMPTZ DEFAULT NOW()
       )
     `);
+    // Every email both services send (the inspector app writes here too).
+    // status/status_at are filled in by Resend's delivery webhook.
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS message_log (
+        id            SERIAL PRIMARY KEY,
+        sent_at       TIMESTAMPTZ DEFAULT NOW(),
+        to_addr       TEXT,
+        cc_addr       TEXT,
+        subject       TEXT,
+        kind          TEXT,
+        conf_id       TEXT,
+        source        TEXT,
+        ok            BOOLEAN NOT NULL,
+        error         TEXT,
+        provider_id   TEXT,
+        status        TEXT,
+        status_at     TIMESTAMPTZ,
+        status_detail TEXT
+      )
+    `);
+    await pool.query(`CREATE INDEX IF NOT EXISTS message_log_provider_idx ON message_log (provider_id)`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS message_log_sent_idx ON message_log (sent_at DESC)`);
     await pool.query(`
       CREATE TABLE IF NOT EXISTS saved_contacts (
         id           SERIAL PRIMARY KEY,
@@ -900,8 +969,56 @@ async function sendEmail(to, subject, html, attachments, replyTo, cc) {
     clearTimeout(timeout);
     const data = await r.json();
     if (!r.ok) throw new Error(JSON.stringify(data));
+    await logEmail({ to: to, cc: cc, subject: safeSubject, ok: true, providerId: data && data.id });
     return data;
-  } catch(e) { throw e; }
+  } catch(e) {
+    await logEmail({ to: to, cc: cc, subject: safeSubject, ok: false, error: e.name === 'AbortError' ? 'Timed out reaching Resend' : e.message });
+    throw e;
+  }
+}
+
+// ── EMAIL LOG (admin → Messages) ──────────────────────────────
+// What kind of email this is, from its subject line.
+function emailKind(subject) {
+  const s = String(subject || '');
+  if (/reminder/i.test(s)) return 'Reminder';
+  if (/amended|inspection report|report ready|your report/i.test(s)) return 'Report';
+  if (/confirmed/i.test(s)) return 'Confirmation';
+  if (/agreement|sign/i.test(s)) return 'Agreement';
+  if (/review|how did we do|how was your/i.test(s)) return 'Review request';
+  if (/cancel/i.test(s)) return 'Cancellation';
+  if (/reschedul/i.test(s)) return 'Reschedule';
+  if (/new booking|booking request|new inspection|pending/i.test(s)) return 'Booking alert';
+  if (/receipt/i.test(s)) return 'Receipt';
+  if (/updated/i.test(s)) return 'Update';
+  if (/^contact/i.test(s)) return 'Contact form';
+  if (/alert|failed/i.test(s)) return 'System alert';
+  return 'Other';
+}
+function confFromSubject(subject) {
+  const m = String(subject || '').match(/\[([A-Z]{2,5}-[A-Za-z0-9-]+)\]/);
+  return m ? m[1] : null;
+}
+const _emailFailAlertAt = {};
+async function logEmail(o) {
+  const list = v => (Array.isArray(v) ? v : (v ? [v] : [])).join(', ');
+  const toStr = list(o.to);
+  try {
+    await pool.query(
+      `INSERT INTO message_log (to_addr, cc_addr, subject, kind, conf_id, source, ok, error, provider_id, status, status_at)
+       VALUES ($1,$2,$3,$4,$5,'website',$6,$7,$8,$9,NOW())`,
+      [toStr || null, list(o.cc) || null, o.subject || null, emailKind(o.subject), confFromSubject(o.subject),
+       !!o.ok, o.error ? String(o.error).slice(0, 1000) : null, o.providerId || null, o.ok ? 'sent' : 'failed']
+    );
+  } catch (e) { console.warn('message_log insert failed:', e.message); }
+  // A client email that didn't go out → text the owner (max once per 10 min per address).
+  if (!o.ok && process.env.OWNER_PHONE && toStr && toStr.toLowerCase() !== String(process.env.OWNER_EMAIL || 'santanpropertyinspections@gmail.com').toLowerCase()) {
+    const now = Date.now();
+    if (!_emailFailAlertAt[toStr] || now - _emailFailAlertAt[toStr] > 10 * 60 * 1000) {
+      _emailFailAlertAt[toStr] = now;
+      sms(process.env.OWNER_PHONE, '📧 Email NOT sent to ' + toStr + ' — "' + String(o.subject || '').slice(0, 80) + '". Check admin → Messages.').catch(function(){});
+    }
+  }
 }
 
 // ── EMAIL HELPERS ─────────────────────────────────────────────
@@ -3770,7 +3887,7 @@ tr:hover td{background:rgba(201,168,76,.04);}
 <body>
 <nav>
   <h1>San Tan Property Inspections — Admin</h1>
-  <span style="display:flex;align-items:center;gap:14px"><span id="lastRefresh"></span><a href="/admin/new-inspection" style="color:#C9A84C;font-size:.78rem;text-decoration:none;border:1px solid #C9A84C;padding:5px 12px;border-radius:6px">+ New Inspection</a><a href="/admin/contacts" style="color:#C9A84C;font-size:.78rem;text-decoration:none;border:1px solid #C9A84C;padding:5px 12px;border-radius:6px">Contacts</a><a href="/admin/sms-log" style="color:#C9A84C;font-size:.78rem;text-decoration:none;border:1px solid #C9A84C;padding:5px 12px;border-radius:6px">SMS Log</a><a href="/admin/logout" style="color:#C9A84C;font-size:.78rem;text-decoration:none;border:1px solid #C9A84C;padding:5px 12px;border-radius:6px">Sign Out</a></span>
+  <span style="display:flex;align-items:center;gap:14px"><span id="lastRefresh"></span><a href="/admin/new-inspection" style="color:#C9A84C;font-size:.78rem;text-decoration:none;border:1px solid #C9A84C;padding:5px 12px;border-radius:6px">+ New Inspection</a><a href="/admin/contacts" style="color:#C9A84C;font-size:.78rem;text-decoration:none;border:1px solid #C9A84C;padding:5px 12px;border-radius:6px">Contacts</a><a href="/admin/messages" style="color:#C9A84C;font-size:.78rem;text-decoration:none;border:1px solid #C9A84C;padding:5px 12px;border-radius:6px">Messages</a><a href="/admin/logout" style="color:#C9A84C;font-size:.78rem;text-decoration:none;border:1px solid #C9A84C;padding:5px 12px;border-radius:6px">Sign Out</a></span>
 </nav>
 <div class="wrap">
   <div class="stats" id="stats"><div class="stat"><div class="lbl">Loading...</div><div class="val">—</div></div></div>
@@ -4425,6 +4542,138 @@ app.post('/admin/contacts-delete', adminActionLimiter, async function(req, res) 
     await pool.query('DELETE FROM saved_contacts WHERE id = $1', [id]);
     res.json({ success: true });
   } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ── ADMIN: MESSAGES (every email + text, both services) ──────
+app.get('/admin/messages', adminAuthLimiter, async function(req, res) {
+  if (!checkAdmin(req)) return res.redirect('/admin/login');
+  if (adminRole(req) !== 'jaren') return res.status(403).send('Not available');
+  const show = ['problems', 'email', 'sms'].includes(req.query.show) ? req.query.show : 'all';
+  const q = String(req.query.q || '').trim().slice(0, 100);
+  let rows = [], problems30 = 0, total30 = 0, tracking = false;
+  try {
+    const where = [];
+    const params = [];
+    if (show === 'email') where.push(`channel = 'email'`);
+    if (show === 'sms') where.push(`channel = 'sms'`);
+    if (show === 'problems') where.push(`(NOT ok OR status IN ('bounced','complained','failed'))`);
+    if (q) { params.push('%' + q.toLowerCase() + '%'); where.push(`(LOWER(COALESCE(to_addr,'')) LIKE $1 OR LOWER(COALESCE(body,'')) LIKE $1 OR LOWER(COALESCE(conf_id,'')) LIKE $1)`); }
+    const r = await pool.query(`
+      SELECT * FROM (
+        SELECT 'email' AS channel, id, sent_at, to_addr, cc_addr, subject AS body, kind, conf_id, source, ok, error, status, status_at, status_detail
+          FROM message_log
+        UNION ALL
+        SELECT 'sms', id, sent_at, to_number, NULL, body, 'Text', NULL, source, ok, error,
+               CASE WHEN ok THEN 'sent' ELSE 'failed' END, NULL, NULL
+          FROM sms_log
+      ) m
+      ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+      ORDER BY sent_at DESC LIMIT 500`, params);
+    rows = r.rows;
+    const c = await pool.query(`
+      SELECT
+        (SELECT COUNT(*) FROM message_log WHERE sent_at > NOW() - INTERVAL '30 days' AND (NOT ok OR status IN ('bounced','complained','failed')))
+      + (SELECT COUNT(*) FROM sms_log WHERE sent_at > NOW() - INTERVAL '30 days' AND NOT ok) AS problems,
+        (SELECT COUNT(*) FROM message_log WHERE sent_at > NOW() - INTERVAL '30 days')
+      + (SELECT COUNT(*) FROM sms_log WHERE sent_at > NOW() - INTERVAL '30 days') AS total,
+        (SELECT COUNT(*) FROM message_log WHERE status IN ('delivered','bounced','complained','delayed')) AS tracked`);
+    problems30 = Number(c.rows[0].problems); total30 = Number(c.rows[0].total); tracking = Number(c.rows[0].tracked) > 0;
+  } catch (e) { console.error('messages fetch:', e.message); }
+
+  const statusInfo = {
+    sent:       ['Sent', 'badge-sent', 'Accepted by the email service; delivery not confirmed yet'],
+    delivered:  ['Delivered', 'badge-signed', "Reached the recipient's inbox server"],
+    delayed:    ['Delayed', 'badge-warn', 'Temporarily delayed; the email service keeps retrying'],
+    bounced:    ['Bounced', 'badge-unsigned', 'Not delivered (bad or full address)'],
+    complained: ['Marked spam', 'badge-unsigned', 'The recipient marked it as spam'],
+    failed:     ['Failed', 'badge-unsigned', 'Never went out'],
+  };
+  const fmt = d => d ? new Date(d).toLocaleString('en-US', { timeZone: 'America/Phoenix', dateStyle: 'medium', timeStyle: 'short' }) : '';
+  const rowsHtml = rows.length ? rows.map(function(m) {
+    const st = statusInfo[m.status] || statusInfo[m.ok ? 'sent' : 'failed'];
+    const isProblem = !m.ok || ['bounced', 'complained', 'failed'].includes(m.status);
+    const detail = m.error || m.status_detail;
+    const bodyText = String(m.body || '');
+    return '<tr' + (isProblem ? ' class="prob"' : '') + '>'
+      + '<td class="nw">' + fmt(m.sent_at) + '</td>'
+      + '<td><span class="ch ch-' + m.channel + '">' + (m.channel === 'sms' ? 'Text' : 'Email') + '</span><div class="kind">' + escapeHtml(m.kind || '') + '</div></td>'
+      + '<td class="to">' + escapeHtml(m.to_addr || '—') + (m.cc_addr ? '<div class="kind">cc ' + escapeHtml(m.cc_addr) + '</div>' : '') + '</td>'
+      + '<td><span class="badge ' + st[1] + '" title="' + escapeHtml(st[2]) + '">' + st[0] + '</span>'
+        + (m.status_at && m.status !== 'sent' && m.status !== 'failed' ? '<div class="kind">' + fmt(m.status_at) + '</div>' : '')
+        + (detail ? '<div class="resc-msg">' + escapeHtml(String(detail).slice(0, 200)) + '</div>' : '') + '</td>'
+      + '<td class="msg">' + escapeHtml(bodyText.length > 160 ? bodyText.slice(0, 160) + '…' : bodyText) + '</td>'
+      + '<td class="agent">' + escapeHtml(m.conf_id || '') + '</td>'
+      + '</tr>';
+  }).join('') : '<tr><td colspan="6" class="empty">' + (show === 'problems' ? 'No problems. Everything went out.' : 'Nothing logged yet. Emails are tracked from this update forward; texts go back further.') + '</td></tr>';
+
+  const tab = (key, label) => '<a class="tab' + (show === key ? ' on' : '') + '" href="/admin/messages?show=' + key + (q ? '&q=' + encodeURIComponent(q) : '') + '">' + label + '</a>';
+  res.send(`<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Messages — San Tan Admin</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box;}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#0F1C35;color:#BEC8D8;min-height:100vh;}
+nav{background:#0a1428;border-bottom:2px solid #C9A84C;padding:14px 28px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+nav h1{font-size:1rem;font-weight:700;color:#C9A84C;letter-spacing:1px;text-transform:uppercase;}
+nav a{color:#C9A84C;font-size:.78rem;text-decoration:none;border:1px solid #C9A84C;padding:5px 12px;border-radius:6px}
+.wrap{max-width:1200px;margin:0 auto;padding:24px 16px;}
+.sum{display:flex;gap:12px;flex-wrap:wrap;margin-bottom:16px}
+.tile{background:#1B2D52;border-radius:10px;padding:14px 18px;min-width:180px}
+.tile b{display:block;font-size:1.6rem;color:#fff}.tile span{font-size:.72rem;text-transform:uppercase;letter-spacing:1px;color:#8A9AB5}
+.tile.bad b{color:#ff8a7a}.tile.good b{color:#1ab464}
+.note{font-size:.78rem;color:#8A9AB5;margin-bottom:14px;line-height:1.5}
+.bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px}
+.tab{color:#BEC8D8;text-decoration:none;font-size:.78rem;padding:6px 12px;border-radius:16px;border:1px solid #243660}
+.tab.on{background:#C9A84C;color:#0a1428;border-color:#C9A84C;font-weight:700}
+form{margin-left:auto;display:flex;gap:6px}
+input[type=search]{background:#0a1428;border:1px solid #243660;color:#fff;border-radius:6px;padding:7px 10px;font-size:.82rem;min-width:220px}
+button{background:#C9A84C;border:0;color:#0a1428;font-weight:700;border-radius:6px;padding:7px 12px;font-size:.78rem;cursor:pointer}
+.card{background:#1B2D52;border-radius:10px;overflow-x:auto}
+table{width:100%;border-collapse:collapse;min-width:820px}
+th{padding:10px 14px;text-align:left;font-size:.7rem;text-transform:uppercase;letter-spacing:1px;color:#4A5A7A;border-bottom:1px solid #243660;white-space:nowrap;}
+td{padding:11px 14px;font-size:.82rem;border-bottom:1px solid #162240;vertical-align:top;}
+tr.prob td{background:rgba(192,57,43,.08)}
+.nw{white-space:nowrap}.to{word-break:break-all;max-width:220px}.msg{max-width:380px;color:#D7DEEA}
+.kind{font-size:.72rem;color:#8A9AB5;margin-top:3px}
+.agent{font-size:.78rem;color:#8A9AB5;white-space:nowrap}
+.ch{font-size:.68rem;font-weight:700;padding:2px 7px;border-radius:5px;text-transform:uppercase}
+.ch-email{background:rgba(120,160,255,.15);color:#9db8ff}.ch-sms{background:rgba(201,168,76,.15);color:#C9A84C}
+.badge{display:inline-block;font-size:.65rem;font-weight:700;padding:2px 7px;border-radius:10px;text-transform:uppercase;letter-spacing:.5px;cursor:help}
+.badge-signed{background:rgba(26,180,100,.15);color:#1ab464;}
+.badge-sent{background:rgba(190,200,216,.12);color:#BEC8D8;}
+.badge-warn{background:rgba(232,168,60,.15);color:#e8b45c;}
+.badge-unsigned{background:rgba(192,57,43,.2);color:#ff8a7a;}
+.resc-msg{font-size:.72rem;color:#8A9AB5;margin-top:3px;font-style:italic;}
+.empty{padding:32px;text-align:center;color:#8A9AB5;font-size:.85rem;}
+@media (max-width:700px){
+  nav{padding:12px 16px} .wrap{padding:16px 12px}
+  .sum{flex-wrap:nowrap}.tile{min-width:0;flex:1;padding:12px}.tile b{font-size:1.3rem}.tile span{font-size:.62rem}
+  form{margin-left:0;width:100%}input[type=search]{min-width:0;flex:1}
+  table{min-width:0}table,tbody,tr,td{display:block;width:100%}tr.hd{display:none}
+  tr{border-bottom:1px solid #243660;padding:10px 12px}
+  td{border:0;padding:2px 0;max-width:none!important}
+  td.nw{font-size:.72rem;color:#8A9AB5}td.agent{font-size:.72rem;margin-top:2px}td.agent:empty{display:none}
+  tr.prob{background:rgba(192,57,43,.08)}tr.prob td{background:none}
+  td.msg{font-size:.78rem;color:#BEC8D8;margin-top:4px}
+  td .kind{display:inline;margin-left:6px}
+}
+</style></head><body>
+<nav><h1>Messages</h1><span style="display:flex;gap:8px"><a href="/admin/sms-log">Resend failed texts</a><a href="/admin">← Back to admin</a></span></nav>
+<div class="wrap">
+  <div class="sum">
+    <div class="tile ${problems30 ? 'bad' : 'good'}"><b>${problems30}</b><span>Problems · last 30 days</span></div>
+    <div class="tile"><b>${total30}</b><span>Emails + texts · last 30 days</span></div>
+  </div>
+  <p class="note">Every email and text from your booking site and inspector app. <b>Sent</b> = the email service accepted it. ${tracking ? '<b>Delivered</b> / <b>Bounced</b> / <b>Marked spam</b> update automatically from Resend.' : 'Delivered / Bounced updates turn on once Resend is connected.'} You get a text whenever an email fails or bounces. Hover a status for what it means.</p>
+  <div class="bar">
+    ${tab('all', 'All')}${tab('problems', 'Problems' + (problems30 ? ' (' + problems30 + ')' : ''))}${tab('email', 'Emails')}${tab('sms', 'Texts')}
+    <form method="get" action="/admin/messages"><input type="hidden" name="show" value="${show}"><input type="search" name="q" value="${escapeHtml(q)}" placeholder="Search name, email, phone, conf #"><button>Search</button></form>
+  </div>
+  <div class="card"><table>
+    <tr class="hd"><th>When</th><th>Type</th><th>To</th><th>Status</th><th>Subject / message</th><th>Booking</th></tr>
+    ${rowsHtml}
+  </table></div>
+</div></body></html>`);
 });
 
 app.get('/admin/sms-log', adminAuthLimiter, async function(req, res) {
