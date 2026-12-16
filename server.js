@@ -302,6 +302,17 @@ app.post('/api/resend/webhook', express.raw({ type: '*/*', limit: '1mb' }), asyn
   }
 });
 
+// Basic security headers on every page (admin included): no framing by other
+// sites (clickjacking), no MIME sniffing, HTTPS-only, and don't leak full
+// URLs (which contain signed tokens) to other sites.
+app.disable('x-powered-by');
+app.use(function(req, res, next) {
+  res.set('X-Frame-Options', 'SAMEORIGIN');
+  res.set('X-Content-Type-Options', 'nosniff');
+  res.set('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.set('Strict-Transport-Security', 'max-age=15552000');
+  next();
+});
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use(cors({
@@ -437,6 +448,21 @@ async function initDb() {
       CREATE UNIQUE INDEX IF NOT EXISTS saved_contacts_type_email_idx
       ON saved_contacts (type, LOWER(email)) WHERE email IS NOT NULL AND email <> ''
     `);
+    // Round-trip miles for inspector-app reports with no booking (see MILEAGE).
+    try { await pool.query('ALTER TABLE reports ADD COLUMN IF NOT EXISTS round_trip_miles NUMERIC'); } catch (_) {}
+    // Which company an inspector-app-only report was for ('santan' or '360').
+    try { await pool.query('ALTER TABLE reports ADD COLUMN IF NOT EXISTS trip_company TEXT'); } catch (_) {}
+    // Trips added by hand on the Mileage page (jobs that aren't in either app).
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS mileage_trips (
+        id         SERIAL PRIMARY KEY,
+        trip_date  DATE NOT NULL,
+        address    TEXT NOT NULL,
+        company    TEXT NOT NULL DEFAULT '360',
+        miles      NUMERIC,
+        note       TEXT,
+        created_at TIMESTAMPTZ DEFAULT NOW()
+      )`);
     await pool.query(`DELETE FROM pending_bookings WHERE created_at < NOW() - INTERVAL '48 hours'`);
     console.log('DB ready');
   } catch (e) {
@@ -478,6 +504,74 @@ const CALENDAR_ID       = process.env.GOOGLE_CALENDAR_ID || 'primary';
 const BLOCK_CALENDAR_ID = '21fd9f285b32f1b290a601236f376d2495c6c0a363d4224bce7c0bc4aca7e65b@group.calendar.google.com';
 const TIMEZONE    = 'America/Phoenix';
 const ALL_SLOTS   = ['8:00 AM','8:30 AM','9:00 AM','9:30 AM','10:00 AM','10:30 AM','11:00 AM','11:30 AM','12:00 PM','12:30 PM','1:00 PM','1:30 PM','2:00 PM','2:30 PM','3:00 PM'];
+
+// ── CALENDAR BUSY TIMES ───────────────────────────────────────
+// Everything that should block a booking: the business calendar, the
+// "Inspection Availability" block calendar, plus any extra calendars listed in
+// EXTRA_BUSY_CALENDARS (comma-separated calendar IDs, e.g. a personal calendar
+// shared with the business Google account as "See only free/busy" — fire
+// shifts, family events). If the calendar can't be read, the owner gets a text
+// (max every 6h) instead of the site silently showing every slot as open.
+const EXTRA_BUSY_CALENDARS = String(process.env.EXTRA_BUSY_CALENDARS || '').split(',').map(function(x){ return x.trim(); }).filter(Boolean);
+let _calendarAlertAt = 0;
+function calendarProblem(what, err) {
+  console.warn('[calendar] ' + what + ': ' + (err && err.message ? err.message : err));
+  if (process.env.OWNER_PHONE && Date.now() - _calendarAlertAt > 6 * 60 * 60 * 1000) {
+    _calendarAlertAt = Date.now();
+    sms(process.env.OWNER_PHONE, '[San Tan Alert] The booking site could not read your Google Calendar (' + what + '). Open times on the website may be wrong until this is fixed. Error: ' + String(err && err.message ? err.message : err).slice(0, 120)).catch(function(){});
+  }
+}
+// Returns { ranges: [{start, end}], allDayBlocked } for the window.
+async function getBusyRanges(timeMin, timeMax) {
+  const ranges = [];
+  let allDayBlocked = false;
+  const addEvents = function(items) {
+    (items || []).forEach(function(ev) {
+      if (!ev.start) return;
+      if (ev.status === 'cancelled') return;
+      if (ev.start.date && !ev.start.dateTime) { allDayBlocked = true; return; }
+      const st = new Date(ev.start.dateTime);
+      const en = ev.end && ev.end.dateTime ? new Date(ev.end.dateTime) : new Date(st.getTime() + 60 * 60000);
+      ranges.push({ start: st, end: en });
+    });
+  };
+  const jobs = [
+    calendar.events.list({ calendarId: CALENDAR_ID, timeMin: timeMin, timeMax: timeMax, singleEvents: true, orderBy: 'startTime' })
+      .then(function(r){ addEvents(r.data.items); })
+      .catch(function(e){ calendarProblem('main calendar', e); }),
+    calendar.events.list({ calendarId: BLOCK_CALENDAR_ID, timeMin: timeMin, timeMax: timeMax, singleEvents: true, orderBy: 'startTime' })
+      .then(function(r){ addEvents(r.data.items); })
+      .catch(function(e){ calendarProblem('block calendar', e); }),
+  ];
+  if (EXTRA_BUSY_CALENDARS.length) {
+    jobs.push(calendar.freebusy.query({ requestBody: { timeMin: timeMin, timeMax: timeMax, timeZone: TIMEZONE, items: EXTRA_BUSY_CALENDARS.map(function(id){ return { id: id }; }) } })
+      .then(function(r) {
+        const cals = (r.data && r.data.calendars) || {};
+        Object.keys(cals).forEach(function(id) {
+          const c = cals[id];
+          if (c.errors && c.errors.length) { calendarProblem('extra calendar ' + id.split('@')[0], c.errors[0].reason); return; }
+          (c.busy || []).forEach(function(b){ ranges.push({ start: new Date(b.start), end: new Date(b.end) }); });
+        });
+      })
+      .catch(function(e){ calendarProblem('extra calendars', e); }));
+  }
+  await Promise.all(jobs);
+  return { ranges: ranges, allDayBlocked: allDayBlocked };
+}
+// Pending + confirmed bookings in the database for a date, as time ranges.
+async function dbBookingRanges(date) {
+  const r = await pool.query(`
+    SELECT data->>'time' AS time, data->>'totalMins' AS mins FROM pending_bookings
+     WHERE data->>'date' = $1 AND created_at > NOW() - INTERVAL '48 hours'
+    UNION ALL
+    SELECT data->>'time', data->>'totalMins' FROM confirmed_bookings
+     WHERE data->>'date' = $1 AND cancelled_at IS NULL`, [date]);
+  return r.rows.filter(function(b){ return b.time; }).map(function(b) {
+    const m = slotToMins(b.time);
+    const st = new Date(date + 'T' + String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0') + ':00-07:00');
+    return { start: st, end: new Date(st.getTime() + (parseInt(b.mins) || 120) * 60000) };
+  });
+}
 
 function slotToMins(slot) {
   const [time, period] = slot.split(' ');
@@ -936,7 +1030,7 @@ async function checkTripCharge(address) {
   const apply = !matchedCity && oneWayMiles !== null && oneWayMiles >= TRIP_CHARGE_MILES;
   return {
     apply,
-    miles: oneWayMiles !== null ? Math.round(oneWayMiles) : null,
+    miles: oneWayMiles !== null ? Math.round(oneWayMiles * 10) / 10 : null, // one-way, 0.1 mi
     city: matchedCity,
   };
 }
@@ -2042,26 +2136,9 @@ app.get('/api/availability', async function(req, res) {
   try {
     const timeMin = `${date}T00:00:00-07:00`;
     const timeMax = `${date}T23:59:59-07:00`;
-    const [mainResp, blockResp] = await Promise.all([
-      calendar.events.list({ calendarId: CALENDAR_ID, timeMin, timeMax, singleEvents: true, orderBy: 'startTime' }).catch(function(e){
-        console.warn('Main calendar fetch failed:', e.message);
-        return { data: { items: [] } };
-      }),
-      calendar.events.list({ calendarId: BLOCK_CALENDAR_ID, timeMin, timeMax, singleEvents: true, orderBy: 'startTime' }).catch(function(e){
-        console.warn('Block calendar fetch failed:', e.message);
-        return { data: { items: [] } };
-      }),
-    ]);
-    const allItems = [...(mainResp.data.items||[]), ...(blockResp.data.items||[])];
-    const dayBlocked = allItems.some(function(ev){ return ev.start && ev.start.date && !ev.start.dateTime; });
-    if (dayBlocked) return res.json({ date, booked: ALL_SLOTS, available: [], dayBlocked: true });
-
-    // Convert calendar events into the same shape as DB bookings (start time + end time).
-    const calendarEvents = allItems.filter(function(ev){ return ev.start && ev.start.dateTime; }).map(function(ev){
-      const evStart = new Date(ev.start.dateTime);
-      const evEnd   = ev.end && ev.end.dateTime ? new Date(ev.end.dateTime) : new Date(evStart.getTime() + 60*60000);
-      return { start: evStart, end: evEnd };
-    });
+    const busy = await getBusyRanges(timeMin, timeMax);
+    if (busy.allDayBlocked) return res.json({ date, booked: ALL_SLOTS, available: [], dayBlocked: true });
+    const calendarEvents = busy.ranges;
 
     // Convert DB bookings into the same shape (start/end Date objects).
     const dbEvents = dbBookings.filter(function(b){ return b.time; }).map(function(b){
@@ -2265,13 +2342,12 @@ app.post('/api/book', bookingLimiter, async function(req, res) {
   const dateFmt    = startDT.toLocaleDateString('en-US',{ weekday:'long', year:'numeric', month:'long', day:'numeric', timeZone: TIMEZONE });
 
   try {
-    // Check both the main calendar and the block calendar (manual time-off blocks).
-    const [chk, blockChk] = await Promise.all([
-      calendar.events.list({ calendarId: CALENDAR_ID, timeMin: startDT.toISOString(), timeMax: endDT.toISOString(), singleEvents: true }),
-      calendar.events.list({ calendarId: BLOCK_CALENDAR_ID, timeMin: startDT.toISOString(), timeMax: endDT.toISOString(), singleEvents: true }).catch(function(){ return { data: { items: [] } }; }),
-    ]);
-    if ((chk.data.items||[]).length || (blockChk.data.items||[]).length)
-      return res.status(409).json({ error:'That slot was just booked — please choose another.' });
+    // Calendar events/blocks AND other bookings already waiting in the
+    // database (two people picking the same slot at the same time).
+    const busy = await getBusyRanges(startDT.toISOString(), endDT.toISOString());
+    const others = await dbBookingRanges(date).catch(function(){ return []; });
+    const clash = busy.allDayBlocked || busy.ranges.concat(others).some(function(r){ return r.start < endDT && r.end > startDT; });
+    if (clash) return res.status(409).json({ error:'That slot was just booked — please choose another.' });
   } catch(e) { console.warn('Slot check failed:', e.message); }
 
   const token      = uuidv4();
@@ -2280,7 +2356,7 @@ app.post('/api/book', bookingLimiter, async function(req, res) {
   // Round-trip driving miles for mileage tracking (tax / per-job analysis).
   // Reuses trip.miles (one-way) so we only hit Distance Matrix once per booking.
   const miles      = (trip.miles !== null && trip.miles !== undefined)
-    ? Math.round(trip.miles * 2 * 100) / 100
+    ? Math.round(trip.miles * 2 * 10) / 10
     : null;
 
   const bookingData = { confId, address, sqft, yearBuilt, inspType, svcLabel, addons, addonsLine, totalPrice, finalPrice, totalMins, date, time, endTime, dateFmt, fullName, buyer, buyerAgent, sellerAgent, notes, extraEmails, discountCode, discountPct, discountAmount, tripCharge: trip, miles, operator: opId, createdAt: Date.now() };
@@ -3908,7 +3984,7 @@ tr:hover td{background:rgba(201,168,76,.04);}
 <body>
 <nav>
   <h1>San Tan Property Inspections — Admin</h1>
-  <span style="display:flex;align-items:center;gap:14px"><span id="lastRefresh"></span><a href="/admin/new-inspection" style="color:#C9A84C;font-size:.78rem;text-decoration:none;border:1px solid #C9A84C;padding:5px 12px;border-radius:6px">+ New Inspection</a><a href="/admin/contacts" style="color:#C9A84C;font-size:.78rem;text-decoration:none;border:1px solid #C9A84C;padding:5px 12px;border-radius:6px">Contacts</a><a href="/admin/messages" style="color:#C9A84C;font-size:.78rem;text-decoration:none;border:1px solid #C9A84C;padding:5px 12px;border-radius:6px">Messages</a><a href="/admin/logout" style="color:#C9A84C;font-size:.78rem;text-decoration:none;border:1px solid #C9A84C;padding:5px 12px;border-radius:6px">Sign Out</a></span>
+  <span style="display:flex;align-items:center;gap:14px"><span id="lastRefresh"></span><a href="/admin/new-inspection" style="color:#C9A84C;font-size:.78rem;text-decoration:none;border:1px solid #C9A84C;padding:5px 12px;border-radius:6px">+ New Inspection</a><a href="/admin/contacts" style="color:#C9A84C;font-size:.78rem;text-decoration:none;border:1px solid #C9A84C;padding:5px 12px;border-radius:6px">Contacts</a><a href="/admin/messages" style="color:#C9A84C;font-size:.78rem;text-decoration:none;border:1px solid #C9A84C;padding:5px 12px;border-radius:6px">Messages</a><a href="/admin/mileage" style="color:#C9A84C;font-size:.78rem;text-decoration:none;border:1px solid #C9A84C;padding:5px 12px;border-radius:6px">Mileage</a><a href="/admin/logout" style="color:#C9A84C;font-size:.78rem;text-decoration:none;border:1px solid #C9A84C;padding:5px 12px;border-radius:6px">Sign Out</a></span>
 </nav>
 <div class="wrap">
   <div class="stats" id="stats"><div class="stat"><div class="lbl">Loading...</div><div class="val">—</div></div></div>
@@ -4031,7 +4107,7 @@ async function load() {
       '<div class="stat"><div class="lbl">Awaiting Payment</div><div class="val" style="color:'+(unpaidCount>0?'#e8a87c':'#C9A84C')+'">'+unpaidCount+'</div><div class="sub">unconfirmed</div></div>' +
       '<div class="stat"><div class="lbl">Unsigned Agreements</div><div class="val" style="color:'+(unsignedCount>0?'#e8a87c':'#1ab464')+'">'+unsignedCount+'</div><div class="sub">pending signature</div></div>' +
       '<div class="stat"><div class="lbl">Reschedule Requests</div><div class="val" style="color:'+(d.reschedules.length>0?'#e8a87c':'#C9A84C')+'">'+d.reschedules.length+'</div><div class="sub">open requests</div></div>' +
-      '<div class="stat"><div class="lbl">Miles This Month</div><div class="val">'+(d.mileage&&d.mileage.monthMiles?Number(d.mileage.monthMiles).toFixed(1):'0')+'</div><div class="sub">YTD '+(d.mileage&&d.mileage.ytdMiles?Number(d.mileage.ytdMiles).toFixed(0):'0')+' &nbsp;<a href="/admin/mileage-csv?from='+(new Date().getFullYear())+'-01-01&to='+(new Date().getFullYear())+'-12-31" style="color:#C9A84C;text-decoration:underline;font-size:.7rem">CSV</a></div></div>' +
+      '<div class="stat"><div class="lbl">Miles This Month</div><div class="val">'+(d.mileage&&d.mileage.monthMiles?Number(d.mileage.monthMiles).toFixed(1):'0')+'</div><div class="sub">YTD '+(d.mileage&&d.mileage.ytdMiles?Number(d.mileage.ytdMiles).toFixed(0):'0')+' &nbsp;<a href="/admin/mileage" style="color:#C9A84C;text-decoration:underline;font-size:.7rem">Details</a></div></div>' +
       ((d.role === 'jaren' && d.jeffOwes && d.jeffOwes.count > 0)
         ? '<div class="stat"><div class="lbl">Jeff Owes</div><div class="val" style="color:#C9A84C">$'+d.jeffOwes.total.toLocaleString()+'</div><div class="sub">'+d.jeffOwes.count+' inspection'+(d.jeffOwes.count!==1?'s':'')+' &times; $'+d.jeffOwes.rate+'</div></div>'
         : '');
@@ -5015,18 +5091,16 @@ app.post('/admin/create-inspection', adminActionLimiter, async function(req, res
   const dateFmt = startDT.toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric', timeZone: TIMEZONE });
 
   try {
-    const [chk, blockChk] = await Promise.all([
-      calendar.events.list({ calendarId: CALENDAR_ID, timeMin: startDT.toISOString(), timeMax: endDT.toISOString(), singleEvents: true }),
-      calendar.events.list({ calendarId: BLOCK_CALENDAR_ID, timeMin: startDT.toISOString(), timeMax: endDT.toISOString(), singleEvents: true }).catch(function () { return { data: { items: [] } }; }),
-    ]);
-    if ((chk.data.items || []).length || (blockChk.data.items || []).length) {
-      return res.status(409).json({ error: 'That slot conflicts with an existing booking or block. Choose another time.' });
+    const busy = await getBusyRanges(startDT.toISOString(), endDT.toISOString());
+    const others = await dbBookingRanges(date).catch(function(){ return []; });
+    if (busy.allDayBlocked || busy.ranges.concat(others).some(function(r){ return r.start < endDT && r.end > startDT; })) {
+      return res.status(409).json({ error: 'That slot conflicts with an existing booking, block or calendar event. Choose another time.' });
     }
   } catch (e) { console.warn('Admin create-inspection slot check failed:', e.message); }
 
   const trip = await checkTripCharge(address);
   const finalPrice = trip.apply ? totalPrice + TRIP_CHARGE_AMT : totalPrice;
-  const miles = (trip.miles !== null && trip.miles !== undefined) ? Math.round(trip.miles * 2 * 100) / 100 : null;
+  const miles = (trip.miles !== null && trip.miles !== undefined) ? Math.round(trip.miles * 2 * 10) / 10 : null;
 
   const bookingData = { confId, address, sqft, yearBuilt, inspType, svcLabel, addons, addonsLine, totalPrice, finalPrice, totalMins, date, time, endTime, dateFmt, fullName, buyer, buyerAgent, sellerAgent, notes, extraEmails: [], discountCode: null, discountPct: null, discountAmount: null, tripCharge: trip, miles, operator: opId, createdAt: Date.now() };
 
@@ -5905,48 +5979,217 @@ app.get('/admin/csv', adminActionLimiter, async function(req, res) {
   }
 });
 
-// Mileage CSV — date-bounded round-trip miles for tax reporting.
+// ── MILEAGE ───────────────────────────────────────────────────
+// Every inspection trip, by INSPECTION date (the day you drove), round trip
+// from OWNER_ADDRESS (home). Two sources:
+//   1. Bookings (website/admin) that weren't cancelled.
+//   2. Reports made in the inspector app with no matching booking (e.g. jobs
+//      from other companies) — miles are computed once and stored on the report.
+const MILEAGE_COMPANIES = {
+  santan: { name: 'San Tan Property Inspections', short: 'San Tan (my company)', color: '#C9A84C' },
+  '360':  { name: '360 Degree Home Inspections',  short: '360 Degree (contract work)', color: '#4A90D9' },
+};
+const MILEAGE_TRIPS_SQL = `
+  SELECT 'booking' AS source, cb.conf_id AS ref, NULL::int AS row_id,
+         CASE WHEN cb.data->>'date' ~ '^\\d{4}-\\d{2}-\\d{2}$' THEN (cb.data->>'date')::date ELSE cb.confirmed_at::date END AS d,
+         cb.data->>'address' AS address, cb.data->>'fullName' AS client, cb.miles AS miles,
+         COALESCE(cb.operator, 'jaren') AS operator, 'santan' AS company
+    FROM confirmed_bookings cb
+   WHERE cb.cancelled_at IS NULL AND cb.miles IS NOT NULL
+  UNION ALL
+  SELECT 'report', r.report_number, NULL::int, COALESCE(r.inspection_date, r.created_at::date), r.address,
+         COALESCE(r.client_name, ''), r.round_trip_miles, COALESCE(r.operator, 'jaren'),
+         COALESCE(r.trip_company, '360')
+    FROM reports r
+   WHERE r.round_trip_miles IS NOT NULL
+     AND NOT EXISTS (SELECT 1 FROM confirmed_bookings cb2 WHERE cb2.conf_id = r.report_data->>'confId')
+  UNION ALL
+  SELECT 'manual', 'Added by hand', m.id, m.trip_date, m.address, COALESCE(m.note, ''), m.miles, 'jaren', m.company
+    FROM mileage_trips m
+   WHERE m.miles IS NOT NULL`;
+
+// ── ADMIN: MILEAGE PAGE ───────────────────────────────────────
+// Every trip for the year, color-coded by company, with per-company totals.
+app.get('/admin/mileage', adminAuthLimiter, async function(req, res) {
+  if (!checkAdmin(req)) return res.redirect('/admin/login');
+  if (adminRole(req) !== 'jaren') return res.status(403).send('Not available');
+  const nowY = Number(new Date().toLocaleDateString('en-US', { timeZone: 'America/Phoenix', year: 'numeric' }));
+  const year = /^\d{4}$/.test(String(req.query.year || '')) ? Number(req.query.year) : nowY;
+  const show = ['santan', '360'].includes(req.query.show) ? req.query.show : 'all';
+  let rows = [], pendingLookups = 0;
+  try {
+    rows = (await pool.query('SELECT * FROM (' + MILEAGE_TRIPS_SQL + ") t WHERE operator = 'jaren' AND d >= $1::date AND d <= $2::date ORDER BY d DESC, ref",
+      [year + '-01-01', year + '-12-31'])).rows;
+    pendingLookups = (await pool.query(`SELECT
+        (SELECT COUNT(*) FROM confirmed_bookings WHERE cancelled_at IS NULL AND miles IS NULL AND COALESCE(operator,'jaren') = 'jaren' AND data->>'date' LIKE $1)
+      + (SELECT COUNT(*) FROM mileage_trips WHERE miles IS NULL AND trip_date >= $2::date AND trip_date <= $3::date) AS n`,
+      [year + '-%', year + '-01-01', year + '-12-31'])).rows[0].n * 1;
+  } catch (e) { console.error('mileage page:', e.message); }
+  const today = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Phoenix' });
+  const totals = { santan: { miles: 0, trips: 0 }, '360': { miles: 0, trips: 0 } };
+  rows.forEach(function(r) {
+    if (new Date(r.d).toISOString().slice(0, 10) > today) return; // only trips already driven
+    const k = r.company === 'santan' ? 'santan' : '360';
+    totals[k].miles += Number(r.miles) || 0; totals[k].trips++;
+  });
+  const fmtD = d => new Date(d).toLocaleDateString('en-US', { timeZone: 'UTC', month: 'short', day: 'numeric', weekday: 'short' });
+  const shown = rows.filter(r => show === 'all' || (show === 'santan' ? r.company === 'santan' : r.company !== 'santan'));
+  const rowHtml = shown.length ? shown.map(function(r) {
+    const k = r.company === 'santan' ? 'santan' : '360';
+    const co = MILEAGE_COMPANIES[k];
+    const future = new Date(r.d).toISOString().slice(0, 10) > today;
+    let actions = '';
+    if (r.source === 'report') {
+      actions = '<form method="post" action="/admin/mileage/report-company" style="display:inline"><input type="hidden" name="ref" value="' + escapeHtml(r.ref) + '"><input type="hidden" name="company" value="' + (k === 'santan' ? '360' : 'santan') + '"><button class="mini">Switch to ' + (k === 'santan' ? '360 Degree' : 'San Tan') + '</button></form>';
+    } else if (r.source === 'manual') {
+      actions = '<form method="post" action="/admin/mileage/manual-company" style="display:inline"><input type="hidden" name="id" value="' + r.row_id + '"><input type="hidden" name="company" value="' + (k === 'santan' ? '360' : 'santan') + '"><button class="mini">Switch to ' + (k === 'santan' ? '360 Degree' : 'San Tan') + '</button></form>'
+        + ' <form method="post" action="/admin/mileage/manual-delete" style="display:inline" onsubmit="return confirm(\'Remove this trip?\')"><input type="hidden" name="id" value="' + r.row_id + '"><button class="mini del">Remove</button></form>';
+    }
+    return '<div class="trip trip-' + k + (future ? ' future' : '') + '">'
+      + '<div class="tl"><span class="tag tag-' + k + '">' + escapeHtml(co.short) + '</span>'
+      + '<div class="addr">' + escapeHtml(r.address || '') + '</div>'
+      + '<div class="meta">' + fmtD(r.d) + (future ? ' · upcoming (not counted yet)' : '') + ' · ' + escapeHtml(r.source === 'booking' ? 'Booking ' + r.ref : r.source === 'manual' ? 'Added by hand' : 'Report ' + r.ref)
+      + (r.client ? ' · ' + escapeHtml(r.client) : '') + '</div></div>'
+      + '<div class="tr"><div class="mi">' + (Number(r.miles) || 0).toFixed(1) + '<span> mi</span></div>' + actions + '</div></div>';
+  }).join('') : '<div class="empty">No trips for this filter yet.</div>';
+  const tab = (k, l) => '<a class="tab' + (show === k ? ' on' : '') + '" href="/admin/mileage?year=' + year + '&show=' + k + '">' + l + '</a>';
+  const yearOpts = [nowY - 2, nowY - 1, nowY].map(y => '<option' + (y === year ? ' selected' : '') + '>' + y + '</option>').join('');
+  const msg = req.query.added ? '<div class="ok">Trip added — miles are being looked up and will appear shortly.</div>' : '';
+  res.send(`<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Mileage — San Tan Admin</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#0F1C35;color:#BEC8D8;min-height:100vh}
+nav{background:#0a1428;border-bottom:2px solid #C9A84C;padding:14px 24px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+nav h1{font-size:1rem;font-weight:700;color:#C9A84C;letter-spacing:1px;text-transform:uppercase}
+nav a{color:#C9A84C;font-size:.78rem;text-decoration:none;border:1px solid #C9A84C;padding:5px 12px;border-radius:6px}
+.wrap{max-width:1000px;margin:0 auto;padding:22px 14px}
+.from{font-size:.78rem;color:#8A9AB5;margin-bottom:14px}
+.sum{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:18px}
+.box{background:#1B2D52;border-radius:10px;padding:14px 16px;border-top:5px solid #8A9AB5}
+.box.santan{border-top-color:#C9A84C}.box.co360{border-top-color:#4A90D9}
+.box .t{font-size:.72rem;text-transform:uppercase;letter-spacing:1px;font-weight:700}
+.box.santan .t{color:#C9A84C}.box.co360 .t{color:#7FB3EA}.box.all .t{color:#BEC8D8}
+.box b{display:block;font-size:1.7rem;color:#fff;margin-top:4px}.box small{font-size:.74rem;color:#8A9AB5}
+.bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px}
+.tab{color:#BEC8D8;text-decoration:none;font-size:.78rem;padding:6px 12px;border-radius:16px;border:1px solid #243660}
+.tab.on{background:#C9A84C;color:#0a1428;border-color:#C9A84C;font-weight:700}
+.bar .r{margin-left:auto;display:flex;gap:8px;align-items:center}
+select,input{background:#0a1428;border:1px solid #243660;color:#fff;border-radius:6px;padding:7px 9px;font-size:.82rem}
+.btn{background:#C9A84C;color:#0a1428;border:0;border-radius:6px;padding:8px 12px;font-weight:700;font-size:.78rem;cursor:pointer;text-decoration:none;display:inline-block}
+.trip{display:flex;justify-content:space-between;gap:12px;background:#1B2D52;border-radius:8px;padding:12px 14px;margin-bottom:8px;border-left:6px solid}
+.trip-santan{border-left-color:#C9A84C}.trip-360{border-left-color:#4A90D9;background:#18304F}
+.trip.future{opacity:.55}
+.tag{font-size:.66rem;font-weight:800;text-transform:uppercase;letter-spacing:.6px;padding:2px 8px;border-radius:5px}
+.tag-santan{background:rgba(201,168,76,.18);color:#E0C068}.tag-360{background:rgba(74,144,217,.2);color:#8CC0F5}
+.addr{color:#fff;font-size:.9rem;margin-top:6px}.meta{font-size:.74rem;color:#8A9AB5;margin-top:3px}
+.tr{text-align:right;white-space:nowrap}.mi{font-size:1.25rem;font-weight:700;color:#fff}.mi span{font-size:.72rem;color:#8A9AB5}
+.mini{background:transparent;border:1px solid #3A5285;color:#BEC8D8;font-size:.66rem;padding:3px 7px;border-radius:5px;cursor:pointer;margin-top:6px}.mini.del{border-color:#7A3A3A;color:#E59A8E}
+.add{background:#1B2D52;border-radius:10px;padding:14px;margin:18px 0}.add h3{font-size:.85rem;color:#fff;margin-bottom:10px}
+.add form{display:grid;grid-template-columns:140px 1fr 200px 1fr auto;gap:8px}
+.ok{background:rgba(26,180,100,.15);color:#7fe0a8;padding:10px 12px;border-radius:8px;margin-bottom:12px;font-size:.85rem}
+.empty{padding:28px;text-align:center;color:#8A9AB5}.note{font-size:.74rem;color:#8A9AB5;margin:10px 0}
+@media(max-width:700px){.sum{grid-template-columns:1fr 1fr}.box.all{grid-column:span 2}.add form{grid-template-columns:1fr}.bar .r{margin-left:0}}
+</style></head><body>
+<nav><h1>Mileage</h1><span style="display:flex;gap:8px"><a href="/admin">← Back to admin</a></span></nav>
+<div class="wrap">
+  ${msg}
+  <div class="from">Round trip from home: ${escapeHtml(process.env.OWNER_ADDRESS || '(home address not set)')} · totals count trips already driven in ${year}</div>
+  <div class="sum">
+    <div class="box santan"><div class="t">San Tan Property Inspections</div><b>${totals.santan.miles.toFixed(1)} mi</b><small>${totals.santan.trips} trips · my company</small></div>
+    <div class="box co360"><div class="t">360 Degree Home Inspections</div><b>${totals['360'].miles.toFixed(1)} mi</b><small>${totals['360'].trips} trips · contract work</small></div>
+    <div class="box all"><div class="t">All business miles</div><b>${(totals.santan.miles + totals['360'].miles).toFixed(1)} mi</b><small>${totals.santan.trips + totals['360'].trips} trips</small></div>
+  </div>
+  <div class="bar">
+    ${tab('all', 'All trips')}${tab('santan', 'San Tan only')}${tab('360', '360 Degree only')}
+    <span class="r"><form method="get" action="/admin/mileage" style="display:flex;gap:6px"><input type="hidden" name="show" value="${show}"><select name="year" onchange="this.form.submit()">${yearOpts}</select></form>
+    <a class="btn" href="/admin/mileage-csv?from=${year}-01-01&to=${year}-12-31">Download for taxes (CSV)</a></span>
+  </div>
+  ${pendingLookups ? '<p class="note">' + pendingLookups + ' trip(s) are waiting on a distance lookup and will appear within 30 minutes.</p>' : ''}
+  <div class="add"><h3>Add a trip that isn't in the apps</h3>
+    <form method="post" action="/admin/mileage/add">
+      <input type="date" name="date" required value="${today}">
+      <input type="text" name="address" required placeholder="Property address, city, AZ">
+      <select name="company"><option value="360">360 Degree Home Inspections</option><option value="santan">San Tan Property Inspections</option></select>
+      <input type="text" name="note" placeholder="Note (optional)">
+      <button class="btn">Add trip</button>
+    </form></div>
+  ${rowHtml}
+  <p class="note">Gold = San Tan Property Inspections (bookings from your site). Blue = 360 Degree Home Inspections. Reports made in the inspector app without a booking are counted as 360 Degree — tap “Switch” if one was your own.</p>
+</div></body></html>`);
+});
+app.post('/admin/mileage/add', adminActionLimiter, express.urlencoded({ extended: false }), async function(req, res) {
+  if (adminRole(req) !== 'jaren') return res.status(403).send('Forbidden');
+  const date = String(req.body.date || ''), address = String(req.body.address || '').trim().slice(0, 300);
+  const company = req.body.company === 'santan' ? 'santan' : '360';
+  const note = String(req.body.note || '').trim().slice(0, 200) || null;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || address.length < 5) return res.status(400).send('Date and address are required.');
+  const ins = await pool.query('INSERT INTO mileage_trips (trip_date, address, company, note) VALUES ($1,$2,$3,$4) RETURNING id', [date, address, company, note]);
+  // Look the distance up right away; the 30-min sweep retries if this fails.
+  try { const t = await checkTripCharge(address); if (t.miles != null) await pool.query('UPDATE mileage_trips SET miles = $1 WHERE id = $2', [Math.round(t.miles * 2 * 10) / 10, ins.rows[0].id]); } catch (_) {}
+  res.redirect('/admin/mileage?year=' + date.slice(0, 4) + '&added=1');
+});
+app.post('/admin/mileage/report-company', adminActionLimiter, express.urlencoded({ extended: false }), async function(req, res) {
+  if (adminRole(req) !== 'jaren') return res.status(403).send('Forbidden');
+  await pool.query('UPDATE reports SET trip_company = $1 WHERE report_number = $2', [req.body.company === 'santan' ? 'santan' : '360', String(req.body.ref || '')]);
+  res.redirect(req.get('referer') || '/admin/mileage');
+});
+app.post('/admin/mileage/manual-company', adminActionLimiter, express.urlencoded({ extended: false }), async function(req, res) {
+  if (adminRole(req) !== 'jaren') return res.status(403).send('Forbidden');
+  await pool.query('UPDATE mileage_trips SET company = $1 WHERE id = $2', [req.body.company === 'santan' ? 'santan' : '360', parseInt(req.body.id) || 0]);
+  res.redirect(req.get('referer') || '/admin/mileage');
+});
+app.post('/admin/mileage/manual-delete', adminActionLimiter, express.urlencoded({ extended: false }), async function(req, res) {
+  if (adminRole(req) !== 'jaren') return res.status(403).send('Forbidden');
+  await pool.query('DELETE FROM mileage_trips WHERE id = $1', [parseInt(req.body.id) || 0]);
+  res.redirect(req.get('referer') || '/admin/mileage');
+});
+
 // Usage: /admin/mileage-csv?from=2026-01-01&to=2026-12-31
-// Header row + per-booking rows + a totals summary row at the bottom.
 app.get('/admin/mileage-csv', adminActionLimiter, async function(req, res) {
   const role = adminRole(req);
-  if (!role) {
-    return res.redirect('/admin/login');
-  }
+  if (!role) return res.redirect('/admin/login');
   const from = String(req.query.from || '');
   const to   = String(req.query.to   || '');
   if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to)) {
     return res.status(400).send('from and to query params required, format YYYY-MM-DD');
   }
-  const scoped = role !== 'jaren';
+  const op = role === 'jaren' ? 'jaren' : 'jeff';
   try {
     const result = await pool.query(
-      `SELECT conf_id, data, miles, confirmed_at
-       FROM confirmed_bookings
-       WHERE cancelled_at IS NULL
-         AND miles IS NOT NULL
-         AND confirmed_at >= $1::date
-         AND confirmed_at <  ($2::date + INTERVAL '1 day')` + (scoped ? " AND operator = 'jeff'" : '') + `
-       ORDER BY confirmed_at ASC`,
-      [from, to]
-    );
+      'SELECT * FROM (' + MILEAGE_TRIPS_SQL + ') t WHERE operator = $1 AND d >= $2::date AND d <= $3::date ORDER BY d ASC, ref ASC',
+      [op, from, to]);
+    const missing = await pool.query(
+      `SELECT COUNT(*)::int AS n FROM confirmed_bookings
+        WHERE cancelled_at IS NULL AND miles IS NULL AND COALESCE(operator,'jaren') = $1
+          AND data->>'date' >= $2 AND data->>'date' <= $3`, [op, from, to]).catch(function(){ return { rows: [{ n: 0 }] }; });
     const escapeCell = function(v){ return '"' + String(v==null?'':v).replace(/"/g,'""') + '"'; };
-    const lines = ['Date Booked,Inspection Date,Conf #,Buyer,Address,Round-Trip Miles'];
+    const lines = [
+      escapeCell('Business mileage — San Tan Property Inspections') + ',,,,,',
+      escapeCell('Round trip from: ' + (process.env.OWNER_ADDRESS || '(OWNER_ADDRESS not set)')) + ',,,,,',
+      '',
+      'Inspection Date,Company,Ref #,Source,Client / Note,Address,Round-Trip Miles'];
     let totalMiles = 0;
+    const byCo = {};
     for (const row of result.rows) {
-      const d = row.data || {};
       const mi = Number(row.miles) || 0;
       totalMiles += mi;
+      const co = MILEAGE_COMPANIES[row.company] || MILEAGE_COMPANIES['360'];
+      byCo[co.name] = (byCo[co.name] || { miles: 0, trips: 0 });
+      byCo[co.name].miles += mi; byCo[co.name].trips++;
       lines.push([
-        escapeCell(new Date(row.confirmed_at).toLocaleDateString('en-US')),
-        escapeCell(d.dateFmt || ''),
-        escapeCell(row.conf_id || ''),
-        escapeCell(d.fullName || ''),
-        escapeCell(d.address || ''),
-        escapeCell(mi.toFixed(2)),
+        escapeCell(new Date(row.d).toLocaleDateString('en-US', { timeZone: 'UTC' })),
+        escapeCell(co.name),
+        escapeCell(row.ref || ''),
+        escapeCell(row.source === 'booking' ? 'Booking' : row.source === 'manual' ? 'Added by hand' : 'Inspector app'),
+        escapeCell(row.client || ''),
+        escapeCell(row.address || ''),
+        escapeCell(mi.toFixed(1)),
       ].join(','));
     }
-    lines.push(',,,,Total,' + escapeCell(totalMiles.toFixed(2)));
+    lines.push('');
+    Object.keys(byCo).forEach(function(n) { lines.push(',,,,,' + escapeCell(n + ' (' + byCo[n].trips + ' trips)') + ',' + escapeCell(byCo[n].miles.toFixed(1))); });
+    lines.push(',,,,,' + escapeCell('All business miles (' + result.rows.length + ' trips)') + ',' + escapeCell(totalMiles.toFixed(1)));
+    if (missing.rows[0].n) lines.push(escapeCell('Note: ' + missing.rows[0].n + ' booking(s) in this range are still waiting on a distance lookup and are not included yet.'));
     res.set('Content-Type', 'text/csv');
     res.set('Content-Disposition', 'attachment; filename="santan_mileage_' + from + '_to_' + to + '.csv"');
     res.send(lines.join('\n'));
@@ -5955,6 +6198,38 @@ app.get('/admin/mileage-csv', adminActionLimiter, async function(req, res) {
     res.status(500).send('Error generating mileage CSV');
   }
 });
+
+// Fill in miles that are missing: bookings whose distance lookup failed, and
+// inspector-app reports with no booking. Runs every 30 min, a few at a time.
+async function backfillMileage() {
+  if (!process.env.GOOGLE_MAPS_API_KEY || !process.env.OWNER_ADDRESS) return;
+  try {
+    await pool.query('ALTER TABLE reports ADD COLUMN IF NOT EXISTS round_trip_miles NUMERIC');
+  } catch (e) { return; } // reports table not there (e.g. local test)
+  try {
+    const b = await pool.query(`SELECT conf_id, data->>'address' AS address FROM confirmed_bookings
+                                 WHERE miles IS NULL AND cancelled_at IS NULL AND COALESCE(data->>'address','') <> ''
+                                 ORDER BY confirmed_at DESC LIMIT 10`);
+    for (const row of b.rows) {
+      const t = await checkTripCharge(row.address);
+      if (t.miles != null) await pool.query('UPDATE confirmed_bookings SET miles = $1 WHERE conf_id = $2 AND miles IS NULL', [Math.round(t.miles * 2 * 10) / 10, row.conf_id]);
+    }
+    const r = await pool.query(`SELECT id, address FROM reports r
+                                 WHERE r.round_trip_miles IS NULL AND COALESCE(r.address,'') <> ''
+                                   AND NOT EXISTS (SELECT 1 FROM confirmed_bookings cb WHERE cb.conf_id = r.report_data->>'confId')
+                                 ORDER BY r.created_at DESC LIMIT 10`);
+    for (const row of r.rows) {
+      const t = await checkTripCharge(row.address);
+      if (t.miles != null) await pool.query('UPDATE reports SET round_trip_miles = $1 WHERE id = $2', [Math.round(t.miles * 2 * 10) / 10, row.id]);
+    }
+    const m = await pool.query('SELECT id, address FROM mileage_trips WHERE miles IS NULL ORDER BY id DESC LIMIT 10');
+    for (const row of m.rows) {
+      const t = await checkTripCharge(row.address);
+      if (t.miles != null) await pool.query('UPDATE mileage_trips SET miles = $1 WHERE id = $2', [Math.round(t.miles * 2 * 10) / 10, row.id]);
+    }
+    if (b.rows.length || r.rows.length || m.rows.length) console.log('[mileage] backfill checked ' + b.rows.length + ' bookings, ' + r.rows.length + ' reports, ' + m.rows.length + ' manual');
+  } catch (e) { console.warn('[mileage] backfill failed:', e.message); }
+}
 
 app.post('/admin/codes/add', adminActionLimiter, async function(req, res) {
   if (adminRole(req) !== 'jaren') return res.status(403).json({ error: 'Forbidden' });
@@ -6020,11 +6295,11 @@ app.get('/admin/data', adminActionLimiter, async function(req, res) {
       // Uses confirmed_at for the cutoff so the tile reflects when the inspection was booked.
       pool.query(`
         SELECT
-          COALESCE(SUM(miles) FILTER (WHERE confirmed_at >= date_trunc('month', NOW())), 0) AS month_miles,
-          COALESCE(SUM(miles) FILTER (WHERE confirmed_at >= date_trunc('year',  NOW())), 0) AS ytd_miles
-        FROM confirmed_bookings
-        WHERE cancelled_at IS NULL` + opFilterConfirmedAnd + `
-      `),
+          COALESCE(SUM(miles) FILTER (WHERE d >= date_trunc('month', NOW() AT TIME ZONE 'America/Phoenix')::date), 0) AS month_miles,
+          COALESCE(SUM(miles) FILTER (WHERE d >= date_trunc('year',  NOW() AT TIME ZONE 'America/Phoenix')::date), 0) AS ytd_miles
+        FROM (` + MILEAGE_TRIPS_SQL + `) t
+        WHERE d <= (NOW() AT TIME ZONE 'America/Phoenix')::date AND operator = $1
+      `, [scoped ? 'jeff' : 'jaren']).catch(function(e){ console.warn('mileage tile:', e.message); return { rows: [{}] }; }),
       // Jeff sub-contractor tally: completed (delivered) Jeff inspections × $50.
       // Counts reports for Jeff's bookings that have been delivered. Only shown to Jaren.
       pool.query(`
@@ -7185,6 +7460,8 @@ initDb().then(function() {
   // First reminder sweep 2 min after boot, then every 30 min.
   setTimeout(processDayBeforeReminders, 2 * 60 * 1000);
   setInterval(processDayBeforeReminders, 30 * 60 * 1000);
+  setTimeout(backfillMileage, 3 * 60 * 1000);
+  setInterval(backfillMileage, 30 * 60 * 1000);
 });
 
 // Process-level safety net — catches anything that escaped route handlers.
