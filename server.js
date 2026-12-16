@@ -535,7 +535,7 @@ const OPERATORS = {
   jaren: {
     inspectorName: 'Jaren Drummond',
     btrNumber:     '79346',
-    replyTo:       process.env.OWNER_EMAIL || 'santanpropertyinspections@gmail.com',
+    replyTo:       'info@santanpropertyinspections.com', // business emails; replies still land in the Gmail inbox
     notifyEmails:  [process.env.OWNER_EMAIL || 'santanpropertyinspections@gmail.com'],
     phone:         '(480) 618-0805',
     sms:           true,
@@ -952,7 +952,7 @@ async function sendEmail(to, subject, html, attachments, replyTo, cc) {
     const timeout = setTimeout(function(){ controller.abort(); }, 15000);
     const body = {
       from: 'San Tan Property Inspections <noreply@santanpropertyinspections.com>',
-      reply_to: replyTo || 'santanpropertyinspections@gmail.com',
+      reply_to: replyTo || 'info@santanpropertyinspections.com',
       to: to,
       subject: safeSubject,
       html: html,
@@ -1140,7 +1140,7 @@ function agreementText(op) {
 Certified Home Inspector — BTR #${cfg.btrNumber}
 ${cfg.inspectorName}
 3850 E Gallatin Way, San Tan Valley, AZ 85143
-${cfg.phone} | santanpropertyinspections@gmail.com | santanpropertyinspections.com
+${cfg.phone} | info@santanpropertyinspections.com | santanpropertyinspections.com
 
 HOME INSPECTION AGREEMENT
 
@@ -2780,19 +2780,19 @@ app.get('/confirm/:token', async function(req, res) {
     // Sends the hub URL — single link that opens the status page where the
     // client can sign the agreement, reschedule, or check report status.
     await sms(buyer.phone,
-      'Hi ' + buyer.firstName + '! Your inspection is confirmed.\n\nAddress: ' + address + '\nDate: ' + dateFmt + '\nTime: ' + time + (endTime ? ' to ' + endTime : '') + '\nService: ' + svcLabel + (addons.length ? '\nAdd-ons: ' + addonsLine : '') + '\nEst. Total: $' + finalPrice + ' (pay day-of)' + (tripCharge.apply ? ' incl. $' + TRIP_CHARGE_AMT + ' trip charge' : '') + '\nConf #: ' + confId + (baPhone ? '\n\nYour agent ' + (baName ? baName.split(' ')[0] : 'your agent') + ' has also been notified.' : '') + '\n\nInspection Hub: ' + hubUrl + '\n\nQuestions? ' + opCfg.phone + ' | santanpropertyinspections@gmail.com\n— San Tan Property Inspections'
+      'Hi ' + buyer.firstName + '! Your inspection is confirmed.\n\nAddress: ' + address + '\nDate: ' + dateFmt + '\nTime: ' + time + (endTime ? ' to ' + endTime : '') + '\nService: ' + svcLabel + (addons.length ? '\nAdd-ons: ' + addonsLine : '') + '\nEst. Total: $' + finalPrice + ' (pay day-of)' + (tripCharge.apply ? ' incl. $' + TRIP_CHARGE_AMT + ' trip charge' : '') + '\nConf #: ' + confId + (baPhone ? '\n\nYour agent ' + (baName ? baName.split(' ')[0] : 'your agent') + ' has also been notified.' : '') + '\n\nInspection Hub: ' + hubUrl + '\n\nQuestions? ' + opCfg.phone + ' | info@santanpropertyinspections.com\n— San Tan Property Inspections'
     );
 
     // SMS - buyer agent (only if phone provided)
     if (baPhone) {
       await sms(baPhone,
-        'Hi ' + (baName ? baName.split(' ')[0] : 'there') + '! Inspection scheduled for your buyer.\n\nAddress: ' + address + '\nBuyer: ' + fullName + '\nDate: ' + dateFmt + ' @ ' + time + '\nService: ' + svcLabel + '\nConf #: ' + confId + '\n\nACTION NEEDED — Confirm with listing agent:\n- Listing agent aware of date & time\n- GAS on & accessible\n- WATER on & accessible\n- ELECTRICAL on & accessible\n- ATTIC ACCESS clear & accessible\n\nQuestions? ' + opCfg.phone + ' | santanpropertyinspections@gmail.com\n— San Tan Property Inspections'
+        'Hi ' + (baName ? baName.split(' ')[0] : 'there') + '! Inspection scheduled for your buyer.\n\nAddress: ' + address + '\nBuyer: ' + fullName + '\nDate: ' + dateFmt + ' @ ' + time + '\nService: ' + svcLabel + '\nConf #: ' + confId + '\n\nACTION NEEDED — Confirm with listing agent:\n- Listing agent aware of date & time\n- GAS on & accessible\n- WATER on & accessible\n- ELECTRICAL on & accessible\n- ATTIC ACCESS clear & accessible\n\nQuestions? ' + opCfg.phone + ' | info@santanpropertyinspections.com\n— San Tan Property Inspections'
       );
     }
 
     if (sellerAgent && sellerAgent.phone) {
       await sms(sellerAgent.phone,
-        'Hi ' + (sellerAgent.name ? sellerAgent.name.split(' ')[0] : 'there') + '! Inspection scheduled at your listing.\n\nAddress: ' + address + '\nDate: ' + dateFmt + ' @ ' + time + '\nService: ' + svcLabel + '\n\nPlease ensure by inspection day:\n- GAS on & accessible\n- WATER on & accessible\n- ELECTRICAL on & accessible\n- ATTIC ACCESS clear & accessible\n\nIMPORTANT: Please send the CBS code so I can access the home, and reply to this message to confirm the inspection.\n\nWARNING: If utilities are NOT on, a $125 re-inspection fee will apply.\n\nQuestions? ' + opCfg.phone + ' | santanpropertyinspections@gmail.com\n— San Tan Property Inspections'
+        'Hi ' + (sellerAgent.name ? sellerAgent.name.split(' ')[0] : 'there') + '! Inspection scheduled at your listing.\n\nAddress: ' + address + '\nDate: ' + dateFmt + ' @ ' + time + '\nService: ' + svcLabel + '\n\nPlease ensure by inspection day:\n- GAS on & accessible\n- WATER on & accessible\n- ELECTRICAL on & accessible\n- ATTIC ACCESS clear & accessible\n\nIMPORTANT: Please send the CBS code so I can access the home, and reply to this message to confirm the inspection.\n\nWARNING: If utilities are NOT on, a $125 re-inspection fee will apply.\n\nQuestions? ' + opCfg.phone + ' | info@santanpropertyinspections.com\n— San Tan Property Inspections'
       );
     }
   }
@@ -5522,7 +5522,7 @@ app.post('/admin/cancel-booking', adminActionLimiter, async function(req, res) {
     + '<tr><td style="padding:6px 0;color:#888">Time</td><td style="color:#2C2C2C;font-weight:600">' + (d.time||'') + '</td></tr>'
     + '</table>'
     + '<p>If you would like to reschedule, please contact us:</p>'
-    + '<p>&#128222; <strong>' + opCfg.phone + '</strong><br>&#9993; <strong>santanpropertyinspections@gmail.com</strong></p>'
+    + '<p>&#128222; <strong>' + opCfg.phone + '</strong><br>&#9993; <strong>info@santanpropertyinspections.com</strong></p>'
   );
 
   try {
