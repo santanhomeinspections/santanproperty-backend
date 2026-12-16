@@ -8,6 +8,7 @@ const express    = require('express');
 const cors       = require('cors');
 const rateLimit  = require('express-rate-limit');
 const { google } = require('googleapis');
+const homegauge = require('./homegauge');
 const { v4: uuidv4 } = require('uuid');
 const { Pool }   = require('pg');
 const crypto     = require('crypto');
@@ -452,6 +453,8 @@ async function initDb() {
     try { await pool.query('ALTER TABLE reports ADD COLUMN IF NOT EXISTS round_trip_miles NUMERIC'); } catch (_) {}
     // Which company an inspector-app-only report was for ('santan' or '360').
     try { await pool.query('ALTER TABLE reports ADD COLUMN IF NOT EXISTS trip_company TEXT'); } catch (_) {}
+    // 360 Degree contract jobs imported from HomeGauge emails (see homegauge.js).
+    await homegauge.initTables(pool);
     // Trips added by hand on the Mileage page (jobs that aren't in either app).
     await pool.query(`
       CREATE TABLE IF NOT EXISTS mileage_trips (
@@ -3730,7 +3733,79 @@ app.get('/cancel/:token', async function(req, res) {
 app.get('/auth/google', function(req, res) {
   res.redirect(oAuth2Client.generateAuthUrl({ access_type:'offline', scope:['https://www.googleapis.com/auth/calendar'], prompt:'consent' }));
 });
+// ── 360 DEGREE (HOMEGAUGE) GMAIL CONNECTION ─────────────────────
+// Read-only access to the 360 Gmail so HomeGauge job emails import themselves.
+// The OAuth "state" is signed and short-lived so only a flow started from
+// admin can store a token.
+function hgState() {
+  const ts = String(Date.now());
+  return 'hg.' + ts + '.' + crypto.createHmac('sha256', process.env.LINK_HMAC_SECRET || 'x').update('hg-oauth:' + ts).digest('hex').slice(0, 32);
+}
+function hgStateValid(st) {
+  const m = String(st || '').match(/^hg\.(\d+)\.([0-9a-f]{32})$/);
+  if (!m || Date.now() - Number(m[1]) > 20 * 60 * 1000) return false;
+  const exp = crypto.createHmac('sha256', process.env.LINK_HMAC_SECRET || 'x').update('hg-oauth:' + m[1]).digest('hex').slice(0, 32);
+  return crypto.timingSafeEqual(Buffer.from(exp), Buffer.from(m[2]));
+}
+function hgOauthClient() {
+  return new google.auth.OAuth2(process.env.GOOGLE_CLIENT_ID, process.env.GOOGLE_CLIENT_SECRET, process.env.GOOGLE_REDIRECT_URI);
+}
+app.get('/admin/mileage/connect-360', adminAuthLimiter, function(req, res) {
+  if (adminRole(req) !== 'jaren') return res.redirect('/admin/login');
+  res.redirect(hgOauthClient().generateAuthUrl({
+    access_type: 'offline', prompt: 'consent', state: hgState(),
+    scope: ['https://www.googleapis.com/auth/gmail.readonly'],
+    login_hint: '360inspectionsaz.jaren@gmail.com',
+  }));
+});
+let _hgSyncing = false;
+async function runHomeGaugeSync(reason) {
+  if (_hgSyncing) return { ok: false, error: 'already running' };
+  _hgSyncing = true;
+  try {
+    const r = await homegauge.syncHomeGauge(pool, google, hgOauthClient);
+    if (r.processed || !r.ok) console.log('[360] sync (' + reason + '):', JSON.stringify(r));
+    if (!r.ok && r.error !== 'not connected' && process.env.OWNER_PHONE && /invalid_grant|unauthorized|revoked/i.test(r.error || '')) {
+      sms(process.env.OWNER_PHONE, '[San Tan Alert] The 360 Degree Gmail connection stopped working (' + r.error.slice(0, 60) + '). Reconnect it on admin → Mileage.').catch(function(){});
+    }
+    if (r.newJobs) backfillMileage().catch(function(){});
+    return r;
+  } finally { _hgSyncing = false; }
+}
+app.post('/admin/mileage/sync-360', adminActionLimiter, async function(req, res) {
+  if (adminRole(req) !== 'jaren') return res.status(403).send('Forbidden');
+  runHomeGaugeSync('manual').catch(function(){});
+  res.redirect('/admin/mileage?syncing=1');
+});
+app.post('/admin/mileage/job', adminActionLimiter, express.urlencoded({ extended: false }), async function(req, res) {
+  if (adminRole(req) !== 'jaren') return res.status(403).send('Forbidden');
+  const id = parseInt(req.body.id) || 0;
+  if (req.body.split === '40' || req.body.split === '70') await pool.query('UPDATE contract_jobs SET split_pct = $1 WHERE id = $2', [Number(req.body.split), id]);
+  if (req.body.excluded === '1' || req.body.excluded === '0') await pool.query('UPDATE contract_jobs SET excluded = $1 WHERE id = $2', [req.body.excluded === '1', id]);
+  res.redirect(req.get('referer') || '/admin/mileage');
+});
+
 app.get('/auth/google/callback', async function(req, res) {
+  if (String(req.query.state || '').startsWith('hg.')) {
+    if (!hgStateValid(req.query.state)) return res.status(400).send('This connection link expired. Start again from admin → Mileage.');
+    if (!req.query.code) return res.status(400).send('Google did not grant access. Start again from admin → Mileage.');
+    try {
+      const c = hgOauthClient();
+      const t = await c.getToken(req.query.code);
+      if (!t.tokens.refresh_token) return res.status(400).send('Google did not return a long-term key. Remove "San Tan" from your Google account\'s third-party access and try again.');
+      c.setCredentials(t.tokens);
+      const prof = await google.gmail({ version: 'v1', auth: c }).users.getProfile({ userId: 'me' });
+      await homegauge.saveRefreshToken(pool, t.tokens.refresh_token, prof.data.emailAddress);
+      runHomeGaugeSync('connected').catch(function(){});
+      const back = (process.env.ADMIN_URL || 'https://admin.santanpropertyinspections.com') + '/admin/mileage?connected=1';
+      return res.send('<!DOCTYPE html><meta name="viewport" content="width=device-width,initial-scale=1"><body style="font-family:sans-serif;background:#0F1C35;color:#fff;padding:40px;text-align:center">'
+        + '<h2 style="color:#C9A84C">Connected ✓</h2><p>Reading 360 Degree jobs from ' + escapeHtml(prof.data.emailAddress) + ' now (read-only). This takes a few minutes.</p>'
+        + '<p><a style="color:#C9A84C" href="' + back + '">Back to Mileage &amp; Income</a></p></body>');
+    } catch (e) {
+      console.error('[360] connect failed:', e.message);
+      return res.status(500).send('Could not connect: ' + escapeHtml(e.message));
+    }
+  }
   const result = await oAuth2Client.getToken(req.query.code);
   res.send('<pre>Add to Railway as GOOGLE_REFRESH_TOKEN:\n\n' + result.tokens.refresh_token + '</pre>');
 });
@@ -5989,87 +6064,144 @@ const MILEAGE_COMPANIES = {
   santan: { name: 'San Tan Property Inspections', short: 'San Tan (my company)', color: '#C9A84C' },
   '360':  { name: '360 Degree Home Inspections',  short: '360 Degree (contract work)', color: '#4A90D9' },
 };
+// Every trip/job, one row each: miles (round trip from home), gross price,
+// and what Jaren actually made (income).
 const MILEAGE_TRIPS_SQL = `
   SELECT 'booking' AS source, cb.conf_id AS ref, NULL::int AS row_id,
          CASE WHEN cb.data->>'date' ~ '^\\d{4}-\\d{2}-\\d{2}$' THEN (cb.data->>'date')::date ELSE cb.confirmed_at::date END AS d,
          cb.data->>'address' AS address, cb.data->>'fullName' AS client, cb.miles AS miles,
-         COALESCE(cb.operator, 'jaren') AS operator, 'santan' AS company
+         COALESCE(cb.operator, 'jaren') AS operator, 'santan' AS company,
+         CASE WHEN cb.data->>'finalPrice' ~ '^[0-9.]+$' THEN (cb.data->>'finalPrice')::numeric END AS gross,
+         100 AS split_pct, NULL::text AS services
     FROM confirmed_bookings cb
-   WHERE cb.cancelled_at IS NULL AND cb.miles IS NOT NULL
+   WHERE cb.cancelled_at IS NULL
   UNION ALL
   SELECT 'report', r.report_number, NULL::int, COALESCE(r.inspection_date, r.created_at::date), r.address,
          COALESCE(r.client_name, ''), r.round_trip_miles, COALESCE(r.operator, 'jaren'),
-         COALESCE(r.trip_company, '360')
+         COALESCE(r.trip_company, 'santan'), NULL::numeric, 100, NULL::text
     FROM reports r
-   WHERE r.round_trip_miles IS NOT NULL
-     AND NOT EXISTS (SELECT 1 FROM confirmed_bookings cb2 WHERE cb2.conf_id = r.report_data->>'confId')
+   WHERE NOT EXISTS (SELECT 1 FROM confirmed_bookings cb2 WHERE cb2.conf_id = r.report_data->>'confId')
+     AND NOT EXISTS (SELECT 1 FROM contract_jobs cj WHERE NOT cj.excluded
+                       AND cj.insp_date = COALESCE(r.inspection_date, r.created_at::date)
+                       AND LOWER(LEFT(cj.address, 12)) = LOWER(LEFT(r.address, 12)))
   UNION ALL
-  SELECT 'manual', 'Added by hand', m.id, m.trip_date, m.address, COALESCE(m.note, ''), m.miles, 'jaren', m.company
-    FROM mileage_trips m
-   WHERE m.miles IS NOT NULL`;
+  SELECT 'hg', COALESCE(cj.report_id, 'HomeGauge'), cj.id, cj.insp_date, cj.address, COALESCE(cj.client, ''), cj.miles,
+         'jaren', cj.company, cj.total, cj.split_pct,
+         (SELECT string_agg(x->>'name', ', ') FROM jsonb_array_elements(cj.services) x WHERE (x->>'name') !~* 'discount')
+    FROM contract_jobs cj
+   WHERE NOT cj.excluded
+  UNION ALL
+  SELECT 'manual', 'Added by hand', m.id, m.trip_date, m.address, COALESCE(m.note, ''), m.miles, 'jaren', m.company,
+         NULL::numeric, 100, NULL::text
+    FROM mileage_trips m`;
 
-// ── ADMIN: MILEAGE PAGE ───────────────────────────────────────
-// Every trip for the year, color-coded by company, with per-company totals.
+// ── ADMIN: MILEAGE & INCOME PAGE ──────────────────────────────
+// Every trip for the year, color-coded by company, with per-company miles and
+// income, plus a year-by-year summary.
 app.get('/admin/mileage', adminAuthLimiter, async function(req, res) {
   if (!checkAdmin(req)) return res.redirect('/admin/login');
   if (adminRole(req) !== 'jaren') return res.status(403).send('Not available');
   const nowY = Number(new Date().toLocaleDateString('en-US', { timeZone: 'America/Phoenix', year: 'numeric' }));
   const year = /^\d{4}$/.test(String(req.query.year || '')) ? Number(req.query.year) : nowY;
   const show = ['santan', '360'].includes(req.query.show) ? req.query.show : 'all';
-  let rows = [], pendingLookups = 0;
+  const today = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Phoenix' });
+  let rows = [], yearly = [], pendingLookups = 0, hg = { connected: false }, excludedCount = 0;
   try {
     rows = (await pool.query('SELECT * FROM (' + MILEAGE_TRIPS_SQL + ") t WHERE operator = 'jaren' AND d >= $1::date AND d <= $2::date ORDER BY d DESC, ref",
       [year + '-01-01', year + '-12-31'])).rows;
-    pendingLookups = (await pool.query(`SELECT
-        (SELECT COUNT(*) FROM confirmed_bookings WHERE cancelled_at IS NULL AND miles IS NULL AND COALESCE(operator,'jaren') = 'jaren' AND data->>'date' LIKE $1)
-      + (SELECT COUNT(*) FROM mileage_trips WHERE miles IS NULL AND trip_date >= $2::date AND trip_date <= $3::date) AS n`,
-      [year + '-%', year + '-01-01', year + '-12-31'])).rows[0].n * 1;
+    yearly = (await pool.query(`SELECT EXTRACT(YEAR FROM d)::int AS y, company,
+          COUNT(*)::int AS trips, COALESCE(SUM(miles),0) AS miles,
+          COALESCE(SUM(gross * split_pct / 100.0),0) AS income, COUNT(*) FILTER (WHERE miles IS NULL)::int AS no_miles
+        FROM (` + MILEAGE_TRIPS_SQL + `) t WHERE operator = 'jaren' AND d <= $1::date GROUP BY 1, 2 ORDER BY 1 DESC`, [today])).rows;
+    pendingLookups = rows.filter(r => r.miles == null).length;
+    hg = await homegauge.getStatus(pool);
+    excludedCount = (await pool.query('SELECT COUNT(*)::int AS n FROM contract_jobs WHERE excluded AND EXTRACT(YEAR FROM insp_date) = $1', [year])).rows[0].n;
   } catch (e) { console.error('mileage page:', e.message); }
-  const today = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Phoenix' });
-  const totals = { santan: { miles: 0, trips: 0 }, '360': { miles: 0, trips: 0 } };
+  const isPast = r => new Date(r.d).toISOString().slice(0, 10) <= today;
+  const money = v => '$' + Number(v || 0).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 0 });
+  const income = r => r.gross != null ? Number(r.gross) * Number(r.split_pct || 100) / 100 : null;
+  const totals = { santan: { miles: 0, trips: 0, income: 0 }, '360': { miles: 0, trips: 0, income: 0 } };
   rows.forEach(function(r) {
-    if (new Date(r.d).toISOString().slice(0, 10) > today) return; // only trips already driven
+    if (!isPast(r)) return;
     const k = r.company === 'santan' ? 'santan' : '360';
-    totals[k].miles += Number(r.miles) || 0; totals[k].trips++;
+    totals[k].miles += Number(r.miles) || 0; totals[k].trips++; totals[k].income += income(r) || 0;
   });
   const fmtD = d => new Date(d).toLocaleDateString('en-US', { timeZone: 'UTC', month: 'short', day: 'numeric', weekday: 'short' });
   const shown = rows.filter(r => show === 'all' || (show === 'santan' ? r.company === 'santan' : r.company !== 'santan'));
+  const switchForm = (action, idField, idVal, k) => '<form method="post" action="' + action + '" style="display:inline"><input type="hidden" name="' + idField + '" value="' + escapeHtml(String(idVal)) + '"><input type="hidden" name="company" value="' + (k === 'santan' ? '360' : 'santan') + '"><button class="mini">Switch to ' + (k === 'santan' ? '360 Degree' : 'San Tan') + '</button></form>';
   const rowHtml = shown.length ? shown.map(function(r) {
     const k = r.company === 'santan' ? 'santan' : '360';
     const co = MILEAGE_COMPANIES[k];
-    const future = new Date(r.d).toISOString().slice(0, 10) > today;
-    let actions = '';
-    if (r.source === 'report') {
-      actions = '<form method="post" action="/admin/mileage/report-company" style="display:inline"><input type="hidden" name="ref" value="' + escapeHtml(r.ref) + '"><input type="hidden" name="company" value="' + (k === 'santan' ? '360' : 'santan') + '"><button class="mini">Switch to ' + (k === 'santan' ? '360 Degree' : 'San Tan') + '</button></form>';
+    const future = !isPast(r);
+    let actions = '', money1 = '';
+    if (r.source === 'hg') {
+      const inc = income(r);
+      money1 = r.gross != null ? '<div class="pay">' + money(inc) + '<span> made</span></div><div class="gross">' + r.split_pct + '% of ' + money(r.gross) + '</div>' : '<div class="gross">price not found</div>';
+      actions = '<form method="post" action="/admin/mileage/job" style="display:inline"><input type="hidden" name="id" value="' + r.row_id + '"><input type="hidden" name="split" value="' + (r.split_pct == 40 ? 70 : 40) + '"><button class="mini">' + (r.split_pct == 40 ? 'Back to 70%' : 'Split job (40%)') + '</button></form>'
+        + ' <form method="post" action="/admin/mileage/job" style="display:inline" onsubmit="return confirm(\'Leave this job out of miles and income (e.g. it was cancelled)?\')"><input type="hidden" name="id" value="' + r.row_id + '"><input type="hidden" name="excluded" value="1"><button class="mini del">Didn’t happen</button></form>';
+    } else if (r.source === 'booking') {
+      money1 = r.gross != null ? '<div class="pay">' + money(r.gross) + '<span> booked</span></div>' : '';
+    } else if (r.source === 'report') {
+      actions = switchForm('/admin/mileage/report-company', 'ref', r.ref, k);
     } else if (r.source === 'manual') {
-      actions = '<form method="post" action="/admin/mileage/manual-company" style="display:inline"><input type="hidden" name="id" value="' + r.row_id + '"><input type="hidden" name="company" value="' + (k === 'santan' ? '360' : 'santan') + '"><button class="mini">Switch to ' + (k === 'santan' ? '360 Degree' : 'San Tan') + '</button></form>'
+      actions = switchForm('/admin/mileage/manual-company', 'id', r.row_id, k)
         + ' <form method="post" action="/admin/mileage/manual-delete" style="display:inline" onsubmit="return confirm(\'Remove this trip?\')"><input type="hidden" name="id" value="' + r.row_id + '"><button class="mini del">Remove</button></form>';
     }
+    const src = r.source === 'booking' ? 'Booking ' + r.ref : r.source === 'manual' ? 'Added by hand' : r.source === 'hg' ? 'HomeGauge' + (r.services ? ' · ' + r.services : '') : 'Report ' + r.ref;
     return '<div class="trip trip-' + k + (future ? ' future' : '') + '">'
       + '<div class="tl"><span class="tag tag-' + k + '">' + escapeHtml(co.short) + '</span>'
       + '<div class="addr">' + escapeHtml(r.address || '') + '</div>'
-      + '<div class="meta">' + fmtD(r.d) + (future ? ' · upcoming (not counted yet)' : '') + ' · ' + escapeHtml(r.source === 'booking' ? 'Booking ' + r.ref : r.source === 'manual' ? 'Added by hand' : 'Report ' + r.ref)
+      + '<div class="meta">' + fmtD(r.d) + (future ? ' · upcoming (not counted yet)' : '') + ' · ' + escapeHtml(src)
       + (r.client ? ' · ' + escapeHtml(r.client) : '') + '</div></div>'
-      + '<div class="tr"><div class="mi">' + (Number(r.miles) || 0).toFixed(1) + '<span> mi</span></div>' + actions + '</div></div>';
+      + '<div class="tr"><div class="mi">' + (r.miles == null ? '…' : (Number(r.miles) || 0).toFixed(1)) + '<span> mi</span></div>' + money1 + '<div>' + actions + '</div></div></div>';
   }).join('') : '<div class="empty">No trips for this filter yet.</div>';
   const tab = (k, l) => '<a class="tab' + (show === k ? ' on' : '') + '" href="/admin/mileage?year=' + year + '&show=' + k + '">' + l + '</a>';
-  const yearOpts = [nowY - 2, nowY - 1, nowY].map(y => '<option' + (y === year ? ' selected' : '') + '>' + y + '</option>').join('');
-  const msg = req.query.added ? '<div class="ok">Trip added — miles are being looked up and will appear shortly.</div>' : '';
+  const years = Array.from(new Set([nowY, nowY - 1, nowY - 2, nowY - 3].concat(yearly.map(y => y.y)))).sort((x, y) => y - x);
+  const yearOpts = years.map(y => '<option' + (y === year ? ' selected' : '') + '>' + y + '</option>').join('');
+  // Year-by-year summary table
+  const byYear = {};
+  yearly.forEach(function(y) { const k = y.company === 'santan' ? 'santan' : '360'; byYear[y.y] = byYear[y.y] || { santan: null, '360': null }; byYear[y.y][k] = y; });
+  const cell = (o, f) => o ? (f === 'miles' ? Number(o.miles).toFixed(0) + ' mi' : f === 'income' ? money(o.income) : o.trips) : '—';
+  const yearRows = Object.keys(byYear).sort((a, b) => b - a).map(function(y) {
+    const o = byYear[y], st = o.santan, t3 = o['360'];
+    const allMi = (st ? Number(st.miles) : 0) + (t3 ? Number(t3.miles) : 0), allInc = (st ? Number(st.income) : 0) + (t3 ? Number(t3.income) : 0);
+    return '<tr><td><a href="/admin/mileage?year=' + y + '">' + y + '</a></td>'
+      + '<td class="g">' + cell(st, 'trips') + '</td><td class="g">' + cell(st, 'miles') + '</td><td class="g">' + cell(st, 'income') + '</td>'
+      + '<td class="b">' + cell(t3, 'trips') + '</td><td class="b">' + cell(t3, 'miles') + '</td><td class="b">' + cell(t3, 'income') + '</td>'
+      + '<td><b>' + allMi.toFixed(0) + ' mi</b></td><td><b>' + money(allInc) + '</b></td></tr>';
+  }).join('');
+  let notice = '';
+  if (req.query.added) notice = '<div class="ok">Trip added — miles are being looked up and will appear shortly.</div>';
+  if (req.query.connected) notice = '<div class="ok">360 Degree Gmail connected. Importing your HomeGauge jobs now — refresh in a few minutes.</div>';
+  if (req.query.syncing) notice = '<div class="ok">Checking the 360 Gmail for new HomeGauge jobs — refresh in a minute.</div>';
+  const hgBox = hg.connected
+    ? '<div class="hg">360 Degree jobs import automatically from <b>' + escapeHtml(hg.account || '') + '</b> (read-only). Last check: ' + (hg.lastSync ? escapeHtml(new Date(hg.lastSync).toLocaleString('en-US', { timeZone: 'America/Phoenix', dateStyle: 'medium', timeStyle: 'short' })) : 'not yet') + '.'
+      + (hg.lastError ? ' <span class="err">Problem: ' + escapeHtml(hg.lastError) + '</span>' : '')
+      + ' <form method="post" action="/admin/mileage/sync-360" style="display:inline"><button class="mini">Check now</button></form>'
+      + (excludedCount ? ' · ' + excludedCount + ' job(s) marked “didn’t happen” this year' : '') + '</div>'
+    : '<div class="hg">Connect the 360 Degree Gmail so your HomeGauge jobs (miles + income) import automatically. Read-only — the site can’t send or change email. <a class="btn" href="/admin/mileage/connect-360">Connect 360 Gmail</a></div>';
   res.send(`<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>Mileage — San Tan Admin</title>
+<title>Mileage & Income — San Tan Admin</title>
 <style>
 *{margin:0;padding:0;box-sizing:border-box}body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#0F1C35;color:#BEC8D8;min-height:100vh}
 nav{background:#0a1428;border-bottom:2px solid #C9A84C;padding:14px 24px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
 nav h1{font-size:1rem;font-weight:700;color:#C9A84C;letter-spacing:1px;text-transform:uppercase}
 nav a{color:#C9A84C;font-size:.78rem;text-decoration:none;border:1px solid #C9A84C;padding:5px 12px;border-radius:6px}
-.wrap{max-width:1000px;margin:0 auto;padding:22px 14px}
+.wrap{max-width:1040px;margin:0 auto;padding:22px 14px}
 .from{font-size:.78rem;color:#8A9AB5;margin-bottom:14px}
+.hg{background:#18304F;border-left:5px solid #4A90D9;border-radius:8px;padding:11px 14px;font-size:.82rem;margin-bottom:14px;line-height:1.6}.hg .err{color:#ff8a7a}
 .sum{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:18px}
 .box{background:#1B2D52;border-radius:10px;padding:14px 16px;border-top:5px solid #8A9AB5}
 .box.santan{border-top-color:#C9A84C}.box.co360{border-top-color:#4A90D9}
 .box .t{font-size:.72rem;text-transform:uppercase;letter-spacing:1px;font-weight:700}
 .box.santan .t{color:#C9A84C}.box.co360 .t{color:#7FB3EA}.box.all .t{color:#BEC8D8}
-.box b{display:block;font-size:1.7rem;color:#fff;margin-top:4px}.box small{font-size:.74rem;color:#8A9AB5}
+.box .two{display:flex;gap:18px;margin-top:6px}.box b{display:block;font-size:1.45rem;color:#fff}.box small{font-size:.72rem;color:#8A9AB5}
+h2{font-size:.85rem;color:#fff;margin:8px 0 8px;text-transform:uppercase;letter-spacing:1px}
+table.yr{width:100%;border-collapse:collapse;background:#1B2D52;border-radius:10px;overflow:hidden;margin-bottom:18px;font-size:.8rem}
+table.yr th{font-size:.66rem;text-transform:uppercase;letter-spacing:.6px;color:#8A9AB5;padding:8px 10px;text-align:left;border-bottom:1px solid #243660}
+table.yr th.g{color:#C9A84C}table.yr th.b{color:#7FB3EA}
+table.yr td{padding:8px 10px;border-bottom:1px solid #162240;color:#D7DEEA}table.yr td a{color:#fff}
+table.yr td.g{background:rgba(201,168,76,.06)}table.yr td.b{background:rgba(74,144,217,.08)}
 .bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px}
 .tab{color:#BEC8D8;text-decoration:none;font-size:.78rem;padding:6px 12px;border-radius:16px;border:1px solid #243660}
 .tab.on{background:#C9A84C;color:#0a1428;border-color:#C9A84C;font-weight:700}
@@ -6082,29 +6214,35 @@ select,input{background:#0a1428;border:1px solid #243660;color:#fff;border-radiu
 .tag{font-size:.66rem;font-weight:800;text-transform:uppercase;letter-spacing:.6px;padding:2px 8px;border-radius:5px}
 .tag-santan{background:rgba(201,168,76,.18);color:#E0C068}.tag-360{background:rgba(74,144,217,.2);color:#8CC0F5}
 .addr{color:#fff;font-size:.9rem;margin-top:6px}.meta{font-size:.74rem;color:#8A9AB5;margin-top:3px}
-.tr{text-align:right;white-space:nowrap}.mi{font-size:1.25rem;font-weight:700;color:#fff}.mi span{font-size:.72rem;color:#8A9AB5}
+.tr{text-align:right;white-space:nowrap}.mi{font-size:1.2rem;font-weight:700;color:#fff}.mi span,.pay span{font-size:.7rem;color:#8A9AB5}
+.pay{font-size:.95rem;font-weight:700;color:#9fe0b8;margin-top:2px}.gross{font-size:.7rem;color:#8A9AB5}
 .mini{background:transparent;border:1px solid #3A5285;color:#BEC8D8;font-size:.66rem;padding:3px 7px;border-radius:5px;cursor:pointer;margin-top:6px}.mini.del{border-color:#7A3A3A;color:#E59A8E}
 .add{background:#1B2D52;border-radius:10px;padding:14px;margin:18px 0}.add h3{font-size:.85rem;color:#fff;margin-bottom:10px}
 .add form{display:grid;grid-template-columns:140px 1fr 200px 1fr auto;gap:8px}
 .ok{background:rgba(26,180,100,.15);color:#7fe0a8;padding:10px 12px;border-radius:8px;margin-bottom:12px;font-size:.85rem}
-.empty{padding:28px;text-align:center;color:#8A9AB5}.note{font-size:.74rem;color:#8A9AB5;margin:10px 0}
-@media(max-width:700px){.sum{grid-template-columns:1fr 1fr}.box.all{grid-column:span 2}.add form{grid-template-columns:1fr}.bar .r{margin-left:0}}
+.empty{padding:28px;text-align:center;color:#8A9AB5}.note{font-size:.74rem;color:#8A9AB5;margin:10px 0;line-height:1.5}
+@media(max-width:700px){.sum{grid-template-columns:1fr 1fr}.box.all{grid-column:span 2}.add form{grid-template-columns:1fr}.bar .r{margin-left:0}table.yr{font-size:.7rem}table.yr th,table.yr td{padding:6px 5px}}
 </style></head><body>
-<nav><h1>Mileage</h1><span style="display:flex;gap:8px"><a href="/admin">← Back to admin</a></span></nav>
+<nav><h1>Mileage &amp; Income</h1><span style="display:flex;gap:8px"><a href="/admin">← Back to admin</a></span></nav>
 <div class="wrap">
-  ${msg}
-  <div class="from">Round trip from home: ${escapeHtml(process.env.OWNER_ADDRESS || '(home address not set)')} · totals count trips already driven in ${year}</div>
+  ${notice}
+  ${hgBox}
+  <div class="from">Miles are round trip from home: ${escapeHtml(process.env.OWNER_ADDRESS || '(home address not set)')}. Totals count jobs already done.</div>
+  <h2>${year}</h2>
   <div class="sum">
-    <div class="box santan"><div class="t">San Tan Property Inspections</div><b>${totals.santan.miles.toFixed(1)} mi</b><small>${totals.santan.trips} trips · my company</small></div>
-    <div class="box co360"><div class="t">360 Degree Home Inspections</div><b>${totals['360'].miles.toFixed(1)} mi</b><small>${totals['360'].trips} trips · contract work</small></div>
-    <div class="box all"><div class="t">All business miles</div><b>${(totals.santan.miles + totals['360'].miles).toFixed(1)} mi</b><small>${totals.santan.trips + totals['360'].trips} trips</small></div>
+    <div class="box santan"><div class="t">San Tan Property Inspections</div><div class="two"><div><b>${totals.santan.miles.toFixed(0)} mi</b><small>${totals.santan.trips} trips</small></div><div><b>${money(totals.santan.income)}</b><small>booked inspections</small></div></div></div>
+    <div class="box co360"><div class="t">360 Degree Home Inspections</div><div class="two"><div><b>${totals['360'].miles.toFixed(0)} mi</b><small>${totals['360'].trips} trips</small></div><div><b>${money(totals['360'].income)}</b><small>your share (70% / 40%)</small></div></div></div>
+    <div class="box all"><div class="t">All business</div><div class="two"><div><b>${(totals.santan.miles + totals['360'].miles).toFixed(0)} mi</b><small>${totals.santan.trips + totals['360'].trips} trips</small></div><div><b>${money(totals.santan.income + totals['360'].income)}</b><small>combined</small></div></div></div>
   </div>
+  <h2>Every year</h2>
+  <table class="yr"><tr><th>Year</th><th class="g">San Tan jobs</th><th class="g">Miles</th><th class="g">Income</th><th class="b">360 jobs</th><th class="b">Miles</th><th class="b">Your share</th><th>All miles</th><th>All income</th></tr>
+  ${yearRows || '<tr><td colspan="9" class="empty">Nothing yet.</td></tr>'}</table>
   <div class="bar">
     ${tab('all', 'All trips')}${tab('santan', 'San Tan only')}${tab('360', '360 Degree only')}
     <span class="r"><form method="get" action="/admin/mileage" style="display:flex;gap:6px"><input type="hidden" name="show" value="${show}"><select name="year" onchange="this.form.submit()">${yearOpts}</select></form>
-    <a class="btn" href="/admin/mileage-csv?from=${year}-01-01&to=${year}-12-31">Download for taxes (CSV)</a></span>
+    <a class="btn" href="/admin/mileage-csv?from=${year}-01-01&to=${year}-12-31">Download ${year} for taxes (CSV)</a></span>
   </div>
-  ${pendingLookups ? '<p class="note">' + pendingLookups + ' trip(s) are waiting on a distance lookup and will appear within 30 minutes.</p>' : ''}
+  ${pendingLookups ? '<p class="note">' + pendingLookups + ' trip(s) still waiting on a distance lookup (shown as “…”). They fill in automatically.</p>' : ''}
   <div class="add"><h3>Add a trip that isn't in the apps</h3>
     <form method="post" action="/admin/mileage/add">
       <input type="date" name="date" required value="${today}">
@@ -6114,7 +6252,7 @@ select,input{background:#0a1428;border:1px solid #243660;color:#fff;border-radiu
       <button class="btn">Add trip</button>
     </form></div>
   ${rowHtml}
-  <p class="note">Gold = San Tan Property Inspections (bookings from your site). Blue = 360 Degree Home Inspections. Reports made in the inspector app without a booking are counted as 360 Degree — tap “Switch” if one was your own.</p>
+  <p class="note">Gold = San Tan Property Inspections (your company; income = booked price). Blue = 360 Degree Home Inspections (contract work; your share = 70% of the HomeGauge total, or 40% on a split job). Repeat HomeGauge notices for the same job count once. Not tax advice — confirm with your tax preparer.</p>
 </div></body></html>`);
 });
 app.post('/admin/mileage/add', adminActionLimiter, express.urlencoded({ extended: false }), async function(req, res) {
@@ -6167,7 +6305,7 @@ app.get('/admin/mileage-csv', adminActionLimiter, async function(req, res) {
       escapeCell('Business mileage — San Tan Property Inspections') + ',,,,,',
       escapeCell('Round trip from: ' + (process.env.OWNER_ADDRESS || '(OWNER_ADDRESS not set)')) + ',,,,,',
       '',
-      'Inspection Date,Company,Ref #,Source,Client / Note,Address,Round-Trip Miles'];
+      'Inspection Date,Company,Ref #,Source,Client / Note,Address,Round-Trip Miles,Job Price,Your Share %,Your Income'];
     let totalMiles = 0;
     const byCo = {};
     for (const row of result.rows) {
@@ -6180,15 +6318,20 @@ app.get('/admin/mileage-csv', adminActionLimiter, async function(req, res) {
         escapeCell(new Date(row.d).toLocaleDateString('en-US', { timeZone: 'UTC' })),
         escapeCell(co.name),
         escapeCell(row.ref || ''),
-        escapeCell(row.source === 'booking' ? 'Booking' : row.source === 'manual' ? 'Added by hand' : 'Inspector app'),
+        escapeCell(row.source === 'booking' ? 'Booking' : row.source === 'manual' ? 'Added by hand' : row.source === 'hg' ? 'HomeGauge' : 'Inspector app'),
         escapeCell(row.client || ''),
         escapeCell(row.address || ''),
-        escapeCell(mi.toFixed(1)),
+        escapeCell(row.miles == null ? '' : mi.toFixed(1)),
+        escapeCell(row.gross == null ? '' : Number(row.gross).toFixed(2)),
+        escapeCell(row.gross == null ? '' : row.split_pct),
+        escapeCell(row.gross == null ? '' : (Number(row.gross) * Number(row.split_pct) / 100).toFixed(2)),
       ].join(','));
+      byCo[co.name].income = (byCo[co.name].income || 0) + (row.gross == null ? 0 : Number(row.gross) * Number(row.split_pct) / 100);
     }
     lines.push('');
-    Object.keys(byCo).forEach(function(n) { lines.push(',,,,,' + escapeCell(n + ' (' + byCo[n].trips + ' trips)') + ',' + escapeCell(byCo[n].miles.toFixed(1))); });
-    lines.push(',,,,,' + escapeCell('All business miles (' + result.rows.length + ' trips)') + ',' + escapeCell(totalMiles.toFixed(1)));
+    let totalIncome = 0;
+    Object.keys(byCo).forEach(function(n) { totalIncome += byCo[n].income || 0; lines.push(',,,,,' + escapeCell(n + ' (' + byCo[n].trips + ' trips)') + ',' + escapeCell(byCo[n].miles.toFixed(1)) + ',,,' + escapeCell((byCo[n].income || 0).toFixed(2))); });
+    lines.push(',,,,,' + escapeCell('All business (' + result.rows.length + ' trips)') + ',' + escapeCell(totalMiles.toFixed(1)) + ',,,' + escapeCell(totalIncome.toFixed(2)));
     if (missing.rows[0].n) lines.push(escapeCell('Note: ' + missing.rows[0].n + ' booking(s) in this range are still waiting on a distance lookup and are not included yet.'));
     res.set('Content-Type', 'text/csv');
     res.set('Content-Disposition', 'attachment; filename="santan_mileage_' + from + '_to_' + to + '.csv"');
@@ -6222,12 +6365,17 @@ async function backfillMileage() {
       const t = await checkTripCharge(row.address);
       if (t.miles != null) await pool.query('UPDATE reports SET round_trip_miles = $1 WHERE id = $2', [Math.round(t.miles * 2 * 10) / 10, row.id]);
     }
+    const cj = await pool.query('SELECT id, address FROM contract_jobs WHERE miles IS NULL AND NOT excluded ORDER BY insp_date DESC LIMIT 60').catch(function(){ return { rows: [] }; });
+    for (const row of cj.rows) {
+      const t = await checkTripCharge(row.address);
+      if (t.miles != null) await pool.query('UPDATE contract_jobs SET miles = $1 WHERE id = $2', [Math.round(t.miles * 2 * 10) / 10, row.id]);
+    }
     const m = await pool.query('SELECT id, address FROM mileage_trips WHERE miles IS NULL ORDER BY id DESC LIMIT 10');
     for (const row of m.rows) {
       const t = await checkTripCharge(row.address);
       if (t.miles != null) await pool.query('UPDATE mileage_trips SET miles = $1 WHERE id = $2', [Math.round(t.miles * 2 * 10) / 10, row.id]);
     }
-    if (b.rows.length || r.rows.length || m.rows.length) console.log('[mileage] backfill checked ' + b.rows.length + ' bookings, ' + r.rows.length + ' reports, ' + m.rows.length + ' manual');
+    if (b.rows.length || r.rows.length || m.rows.length || cj.rows.length) console.log('[mileage] backfill checked ' + b.rows.length + ' bookings, ' + r.rows.length + ' reports, ' + cj.rows.length + ' 360 jobs, ' + m.rows.length + ' manual');
   } catch (e) { console.warn('[mileage] backfill failed:', e.message); }
 }
 
@@ -7460,6 +7608,8 @@ initDb().then(function() {
   // First reminder sweep 2 min after boot, then every 30 min.
   setTimeout(processDayBeforeReminders, 2 * 60 * 1000);
   setInterval(processDayBeforeReminders, 30 * 60 * 1000);
+  setTimeout(function(){ runHomeGaugeSync('startup').catch(function(){}); }, 4 * 60 * 1000);
+  setInterval(function(){ runHomeGaugeSync('scheduled').catch(function(){}); }, 30 * 60 * 1000);
   setTimeout(backfillMileage, 3 * 60 * 1000);
   setInterval(backfillMileage, 30 * 60 * 1000);
 });
