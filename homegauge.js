@@ -250,24 +250,27 @@ async function syncHomeGauge(pool, google, oauthFactory, opts) {
     } while (pageToken && ids.length < 5000);
     summary.listed = ids.length;
     const done = new Set((await pool.query('SELECT gmail_id FROM hg_processed')).rows.map(r => r.gmail_id));
-    const todo = ids.filter(id => !done.has(id)).slice(0, opts.limit || 400);
-    const msgs = [];
-    for (const id of todo) {
+    // Gmail lists newest first; handle oldest first so later notices update
+    // earlier ones. Small batches with a pause between reads stay under
+    // Gmail's per-minute limit; each notice is saved as soon as it's read, so
+    // a stop part-way loses nothing and the next run picks up where it left off.
+    const todo = ids.filter(id => !done.has(id)).reverse();
+    const batch = todo.slice(0, opts.limit || 60);
+    for (const id of batch) {
       const m = await gmail.users.messages.get({ userId: 'me', id, format: 'full' });
       const h = {}; (m.data.payload.headers || []).forEach(x => { h[x.name.toLowerCase()] = x.value; });
-      msgs.push({ id, subject: h.subject || '', date: new Date(Number(m.data.internalDate)), html: findHtml(m.data.payload) });
-    }
-    msgs.sort((a, b) => a.date - b.date);
-    for (const m of msgs) {
+      const subject = h.subject || '', date = new Date(Number(m.data.internalDate)), html = findHtml(m.data.payload);
       let note;
       try {
-        const p = parseHomeGaugeEmail(m.html, m.subject);
-        note = await upsertJob(pool, p, m.id, m.date.toISOString());
+        const p = parseHomeGaugeEmail(html, subject);
+        note = await upsertJob(pool, p, id, date.toISOString());
         if (note.startsWith('new')) summary.newJobs++; else if (note.startsWith('merged')) summary.merged++; else summary.skipped++;
       } catch (e) { note = 'error: ' + e.message; summary.skipped++; }
-      await pool.query('INSERT INTO hg_processed (gmail_id, note) VALUES ($1, $2) ON CONFLICT DO NOTHING', [m.id, note.slice(0, 200)]);
+      await pool.query('INSERT INTO hg_processed (gmail_id, note) VALUES ($1, $2) ON CONFLICT DO NOTHING', [id, note.slice(0, 200)]);
       summary.processed++;
+      await new Promise(r => setTimeout(r, opts.pauseMs == null ? 400 : opts.pauseMs));
     }
+    summary.remaining = todo.length - batch.length;
     await setSetting(pool, 'hg_last_sync', new Date().toISOString());
     await setSetting(pool, 'hg_last_error', '');
   } catch (e) {

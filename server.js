@@ -936,6 +936,10 @@ function computePrice({ sqft, yearBuilt, addons, date, time }) {
 //
 // Owner address is geocoded once on first call and cached. Distance uses Google
 // Distance Matrix (driving miles), matching the inspector app's mileage logic.
+// Server-side Google key (Geocoding + Distance Matrix). The browser key
+// (GOOGLE_MAPS_API_KEY) is locked to the website's address and is refused
+// when the server calls Google, so the server uses its own key when set.
+const MAPS_SERVER_KEY = function(){ return process.env.GOOGLE_MAPS_SERVER_KEY || process.env.GOOGLE_MAPS_API_KEY; };
 const SERVICE_CITIES = ['chandler','gilbert','mesa','tempe','queen creek','san tan valley','florence','apache junction'];
 const TRIP_CHARGE_MILES = 50;
 const TRIP_CHARGE_AMT   = 50;
@@ -944,11 +948,11 @@ const TRIP_CHARGE_AMT   = 50;
 let _ownerCoords = null;
 async function getOwnerCoords() {
   if (_ownerCoords) return _ownerCoords;
-  if (!process.env.OWNER_ADDRESS || !process.env.GOOGLE_MAPS_API_KEY) return null;
+  if (!process.env.OWNER_ADDRESS || !MAPS_SERVER_KEY()) return null;
   try {
     const url = 'https://maps.googleapis.com/maps/api/geocode/json?address='
       + encodeURIComponent(process.env.OWNER_ADDRESS)
-      + '&key=' + process.env.GOOGLE_MAPS_API_KEY;
+      + '&key=' + MAPS_SERVER_KEY();
     const r = await fetch(url);
     const data = await r.json();
     if (data.status === 'OK' && data.results && data.results[0]) {
@@ -989,8 +993,8 @@ let _tripChargeConfigAlertAt = 0;
 async function checkTripCharge(address) {
   const matchedCity = parseServiceCity(address);
 
-  if (!process.env.GOOGLE_MAPS_API_KEY || !process.env.OWNER_ADDRESS) {
-    if (!process.env.GOOGLE_MAPS_API_KEY) console.warn('Trip charge: missing GOOGLE_MAPS_API_KEY');
+  if (!MAPS_SERVER_KEY() || !process.env.OWNER_ADDRESS) {
+    if (!MAPS_SERVER_KEY()) console.warn('Trip charge: missing GOOGLE_MAPS_API_KEY');
     if (process.env.OWNER_PHONE && Date.now() - _tripChargeConfigAlertAt > 3600000) {
       _tripChargeConfigAlertAt = Date.now();
       sms(process.env.OWNER_PHONE, '[San Tan Alert] Trip charge is NOT configured (missing GOOGLE_MAPS_API_KEY or OWNER_ADDRESS) — no trip charges are being applied to any booking until this is fixed.').catch(function(){});
@@ -1010,7 +1014,7 @@ async function checkTripCharge(address) {
       + '?origins=' + originParam
       + '&destinations=' + encodeURIComponent(address)
       + '&units=imperial'
-      + '&key=' + process.env.GOOGLE_MAPS_API_KEY;
+      + '&key=' + MAPS_SERVER_KEY();
 
     const controller = new AbortController();
     const timeout = setTimeout(function(){ controller.abort(); }, 4000);
@@ -1021,6 +1025,11 @@ async function checkTripCharge(address) {
     const elem = data.rows && data.rows[0] && data.rows[0].elements && data.rows[0].elements[0];
     if (elem && elem.status === 'OK' && elem.distance) {
       oneWayMiles = elem.distance.value / 1609.344; // meters → miles
+    }
+    if (data && (data.status === 'REQUEST_DENIED' || data.status === 'OVER_DAILY_LIMIT') && process.env.OWNER_PHONE && Date.now() - _tripChargeConfigAlertAt > 6 * 3600000) {
+      _tripChargeConfigAlertAt = Date.now();
+      console.warn('Distance lookup refused by Google:', data.status, data.error_message || '');
+      sms(process.env.OWNER_PHONE, '[San Tan Alert] Google refused the distance lookup (' + data.status + '). Mileage and trip charges are not being calculated until the Google Maps server key is fixed.').catch(function(){});
     }
   } catch (e) {
     console.warn('Trip charge distance lookup failed:', e.message);
@@ -3769,6 +3778,10 @@ async function runHomeGaugeSync(reason) {
       sms(process.env.OWNER_PHONE, '[San Tan Alert] The 360 Degree Gmail connection stopped working (' + r.error.slice(0, 60) + '). Reconnect it on admin → Mileage.').catch(function(){});
     }
     if (r.newJobs) backfillMileage().catch(function(){});
+    // More left (first import) or Google said slow down → continue in 2 minutes.
+    if ((r.ok && r.remaining > 0) || /quota|rate/i.test(r.error || '')) {
+      setTimeout(function(){ runHomeGaugeSync('continue').catch(function(){}); }, 2 * 60 * 1000);
+    }
     return r;
   } finally { _hgSyncing = false; }
 }
@@ -6345,7 +6358,7 @@ app.get('/admin/mileage-csv', adminActionLimiter, async function(req, res) {
 // Fill in miles that are missing: bookings whose distance lookup failed, and
 // inspector-app reports with no booking. Runs every 30 min, a few at a time.
 async function backfillMileage() {
-  if (!process.env.GOOGLE_MAPS_API_KEY || !process.env.OWNER_ADDRESS) return;
+  if (!MAPS_SERVER_KEY() || !process.env.OWNER_ADDRESS) return;
   try {
     await pool.query('ALTER TABLE reports ADD COLUMN IF NOT EXISTS round_trip_miles NUMERIC');
   } catch (e) { return; } // reports table not there (e.g. local test)
