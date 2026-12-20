@@ -857,7 +857,7 @@ const PRICE_BASE = {
   4000: { p: 650, m: 240 }, 4500: { p: 675, m: 270 }, 9999: { p: 750, m: 300 },
 };
 const PRICE_ADDONS = {
-  termite: { p: 85, m: 30, name: 'Termite Inspection (WDO)' },
+  termite: { p: 80, m: 30, name: 'Termite Inspection (WDO)' },
   pool:    { p: 60, m: 30, name: 'Pool Inspection' },
   spa:     { p: 40, m: 20, name: 'Spa Inspection' },
   shed:    { p: 50, m: 30, name: 'Shed / Out Building' },
@@ -2504,7 +2504,7 @@ function renderJeffIntakePage() {
   <div class="card">
     <h2>Add-Ons (optional)</h2>
     <div class="addons">
-      <label class="addon"><input type="checkbox" class="addon-cb" value="termite"> Termite / WDO ($85)</label>
+      <label class="addon"><input type="checkbox" class="addon-cb" value="termite"> Termite / WDO ($80)</label>
       <label class="addon"><input type="checkbox" class="addon-cb" value="pool"> Pool ($60)</label>
       <label class="addon"><input type="checkbox" class="addon-cb" value="spa"> Spa ($40)</label>
       <label class="addon"><input type="checkbox" class="addon-cb" value="shed"> Shed / Outbuilding ($50)</label>
@@ -2588,7 +2588,7 @@ function initAutocomplete(){
 }
 (function(){
   var PRICE_BASE = {1000:400,1500:425,2000:450,2500:475,3000:550,3500:600,4000:650,4500:675,9999:750};
-  var ADDON_P = {termite:85,pool:60,spa:40,shed:50};
+  var ADDON_P = {termite:80,pool:60,spa:40,shed:50};
   function tier(n){n=Number(n);if(!n||n<=0)return null;if(n<=1000)return 1000;if(n<=1500)return 1500;if(n<=2000)return 2000;if(n<=2500)return 2500;if(n<=3000)return 3000;if(n<=3500)return 3500;if(n<=4000)return 4000;if(n<=4500)return 4500;return 9999;}
   function calc(){
     var t=tier(document.getElementById('sqft').value);
